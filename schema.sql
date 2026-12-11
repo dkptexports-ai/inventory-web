@@ -226,4 +226,41 @@ CREATE POLICY "Allow public read/write on partner_monthly_adjustments" ON partne
 -- Optional settlement month for partner ledger receipts/expenses
 ALTER TABLE partner_ledgers ADD COLUMN IF NOT EXISTS settlement_month TEXT;
 
+-- Partner Capital Settings (PIN Protection, Partner Names & Share Ratio)
+CREATE TABLE IF NOT EXISTS partner_capital_settings (
+  id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+  pin_code TEXT NOT NULL DEFAULT '1234',
+  partner_a_name TEXT NOT NULL DEFAULT 'ANIL MALIK',
+  partner_b_name TEXT NOT NULL DEFAULT 'KARAMBIR GAHALYAN',
+  partner_a_ratio NUMERIC NOT NULL DEFAULT 66.6667,
+  partner_b_ratio NUMERIC NOT NULL DEFAULT 33.3333,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+ALTER TABLE partner_capital_settings ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Allow public read/write on partner_capital_settings" ON partner_capital_settings;
+CREATE POLICY "Allow public read/write on partner_capital_settings" ON partner_capital_settings FOR ALL USING (true) WITH CHECK (true);
+
+INSERT INTO partner_capital_settings (pin_code, partner_a_name, partner_b_name, partner_a_ratio, partner_b_ratio)
+SELECT '1234', 'ANIL MALIK', 'KARAMBIR GAHALYAN', 66.6667, 33.3333
+WHERE NOT EXISTS (SELECT 1 FROM partner_capital_settings);
+
+-- Partner Capital & Investment Ledger Entries
+CREATE TABLE IF NOT EXISTS partner_capital_entries (
+  id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+  entry_date DATE NOT NULL,
+  partner_name TEXT NOT NULL,
+  entry_type TEXT NOT NULL,
+  direction TEXT NOT NULL CHECK (direction IN ('credit', 'debit')),
+  amount NUMERIC NOT NULL DEFAULT 0,
+  description TEXT NOT NULL,
+  reference_no TEXT,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+ALTER TABLE partner_capital_entries ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Allow public read/write on partner_capital_entries" ON partner_capital_entries;
+CREATE POLICY "Allow public read/write on partner_capital_entries" ON partner_capital_entries FOR ALL USING (true) WITH CHECK (true);
 

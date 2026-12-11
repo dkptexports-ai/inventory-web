@@ -570,23 +570,116 @@ export async function savePartnerMonthlyAdjustments(partnerName, monthYear, rows
     .from('partner_monthly_adjustments')
     .delete()
     .eq('partner_name', partnerName)
-    .eq('month_year', monthYear);
+    .eq('month_year', monthYear)
+    .gt('payment', 0)
+    .not('description', 'ilike', 'C/F:%');
 
   if (delError) {
     console.warn('DB delete error in partner_monthly_adjustments:', delError.message);
     throw delError;
   }
 
-  if (validRows.length > 0) {
+  const expenseRows = validRows.filter(r => r.payment > 0 && !r.description.startsWith('C/F:'));
+  if (expenseRows.length > 0) {
     const { error: insError } = await supabase
       .from('partner_monthly_adjustments')
-      .insert(validRows);
+      .insert(expenseRows);
     if (insError) {
       console.warn('DB insert error in partner_monthly_adjustments:', insError.message);
       throw insError;
     }
   }
 
+  return true;
+}
+
+export async function addPartnerMonthlyExpense({ partnerName, monthYear, description, amount }) {
+  if (!partnerName || !monthYear || !description || !amount) {
+    throw new Error('Partner name, period, description, and amount are required.');
+  }
+  const { data, error } = await supabase
+    .from('partner_monthly_adjustments')
+    .insert([{
+      partner_name: partnerName,
+      month_year: monthYear,
+      description: String(description).trim(),
+      payment: Number(amount) || 0,
+      receipt: 0
+    }])
+    .select();
+  if (error) throw error;
+  return data;
+}
+
+export async function addPartnerMonthlyExpensesBulk(partnerName, monthYear, items) {
+  if (!partnerName || !monthYear || !items || items.length === 0) return [];
+  const payload = items
+    .filter(item => item.description && Number(item.amount) > 0)
+    .map(item => ({
+      partner_name: partnerName,
+      month_year: monthYear,
+      description: String(item.description).trim(),
+      payment: Number(item.amount) || 0,
+      receipt: 0
+    }));
+  if (payload.length === 0) return [];
+  const { data, error } = await supabase
+    .from('partner_monthly_adjustments')
+    .insert(payload)
+    .select();
+  if (error) throw error;
+  return data;
+}
+
+export async function deletePartnerMonthlyAdjustment(id) {
+  if (!id) throw new Error('Adjustment record ID is required.');
+  const { error } = await supabase
+    .from('partner_monthly_adjustments')
+    .delete()
+    .eq('id', id);
+  if (error) throw error;
+  return true;
+}
+
+export async function savePartnerCarryForward({ partnerName, monthYear, cfType, amount }) {
+  if (!partnerName || !monthYear) {
+    throw new Error('Partner name and month are required.');
+  }
+
+  // Clear existing C/F entry for this partner & month
+  const { error: delError } = await supabase
+    .from('partner_monthly_adjustments')
+    .delete()
+    .eq('partner_name', partnerName)
+    .eq('month_year', monthYear)
+    .ilike('description', 'C/F:%');
+  if (delError) throw delError;
+
+  const numericAmt = Number(amount) || 0;
+  if (!cfType || cfType === 'none' || numericAmt <= 0) {
+    return true;
+  }
+
+  const row = cfType === 'short'
+    ? {
+        partner_name: partnerName,
+        month_year: monthYear,
+        description: 'C/F: Short / Balance Due Carried Forward',
+        payment: 0,
+        receipt: numericAmt
+      }
+    : {
+        partner_name: partnerName,
+        month_year: monthYear,
+        description: 'C/F: Excess Paid Carried Forward',
+        payment: numericAmt,
+        receipt: 0
+      };
+
+  const { error: insError } = await supabase
+    .from('partner_monthly_adjustments')
+    .insert([row]);
+  if (insError) throw insError;
   return true;
 }
 
@@ -687,6 +780,208 @@ export async function saveEmployeeSequences(month, year, sequences) {
 
   const { error } = await supabase.from('employee_sequences')
     .upsert(payload, { onConflict: 'employee_id,month_year' });
+  if (error) throw error;
+  return true;
+}
+
+// =========================================================================
+// PARTNER CAPITAL ACCOUNT & EQUALIZATION LEDGER (PIN-PROTECTED)
+// =========================================================================
+const DEFAULT_CAPITAL_SETTINGS = {
+  id: 'local-default',
+  pin_code: '1234',
+  partner_a_name: 'ANIL MALIK',
+  partner_b_name: 'KARAMBIR GAHALYAN',
+  partner_a_ratio: 66.6667,
+  partner_b_ratio: 33.3333
+};
+
+const isTableMissingError = (error) => {
+  if (!error) return false;
+  const msg = String(error.message || '').toLowerCase();
+  return (
+    error.code === '42P01' ||
+    error.code === 'PGRST205' ||
+    msg.includes('does not exist') ||
+    msg.includes('schema cache') ||
+    msg.includes('could not find the table')
+  );
+};
+
+export async function getPartnerCapitalSettings() {
+  try {
+    const { data, error } = await supabase
+      .from('partner_capital_settings')
+      .select('*')
+      .limit(1);
+
+    if (error) {
+      if (isTableMissingError(error)) {
+        const local = localStorage.getItem('dkpt_partner_capital_settings');
+        return {
+          settings: local ? JSON.parse(local) : DEFAULT_CAPITAL_SETTINGS,
+          isLocalFallback: true
+        };
+      }
+      throw error;
+    }
+
+    if (data && data.length > 0) {
+      return { settings: data[0], isLocalFallback: false };
+    }
+
+    // Seed initial default settings row in DB if table exists but is empty
+    const { data: inserted, error: insError } = await supabase
+      .from('partner_capital_settings')
+      .insert([{
+        pin_code: DEFAULT_CAPITAL_SETTINGS.pin_code,
+        partner_a_name: DEFAULT_CAPITAL_SETTINGS.partner_a_name,
+        partner_b_name: DEFAULT_CAPITAL_SETTINGS.partner_b_name,
+        partner_a_ratio: DEFAULT_CAPITAL_SETTINGS.partner_a_ratio,
+        partner_b_ratio: DEFAULT_CAPITAL_SETTINGS.partner_b_ratio
+      }])
+      .select();
+
+    if (insError) throw insError;
+    return { settings: inserted[0], isLocalFallback: false };
+  } catch (err) {
+    console.warn('getPartnerCapitalSettings fallback:', err.message);
+    const local = localStorage.getItem('dkpt_partner_capital_settings');
+    return {
+      settings: local ? JSON.parse(local) : DEFAULT_CAPITAL_SETTINGS,
+      isLocalFallback: true
+    };
+  }
+}
+
+export async function updatePartnerCapitalSettings(settingsPayload, isLocalFallback = false) {
+  const clean = {
+    pin_code: String(settingsPayload.pin_code || '1234').trim(),
+    partner_a_name: String(settingsPayload.partner_a_name || 'ANIL MALIK').trim().toUpperCase(),
+    partner_b_name: String(settingsPayload.partner_b_name || 'KARAMBIR GAHALYAN').trim().toUpperCase(),
+    partner_a_ratio: Number(settingsPayload.partner_a_ratio),
+    partner_b_ratio: Number(settingsPayload.partner_b_ratio),
+    updated_at: new Date().toISOString()
+  };
+
+  if (isLocalFallback || !settingsPayload.id || settingsPayload.id === 'local-default') {
+    const saved = { ...DEFAULT_CAPITAL_SETTINGS, ...clean };
+    localStorage.setItem('dkpt_partner_capital_settings', JSON.stringify(saved));
+    if (isLocalFallback) return saved;
+  }
+
+  const { data, error } = await supabase
+    .from('partner_capital_settings')
+    .update(clean)
+    .eq('id', settingsPayload.id)
+    .select();
+
+  if (error) {
+    if (isTableMissingError(error)) {
+      const saved = { ...DEFAULT_CAPITAL_SETTINGS, ...clean };
+      localStorage.setItem('dkpt_partner_capital_settings', JSON.stringify(saved));
+      return saved;
+    }
+    throw error;
+  }
+  return data && data[0] ? data[0] : { ...settingsPayload, ...clean };
+}
+
+export async function getPartnerCapitalEntries() {
+  try {
+    const { data, error } = await supabase
+      .from('partner_capital_entries')
+      .select('*')
+      .order('entry_date', { ascending: true })
+      .order('created_at', { ascending: true });
+
+    if (error) {
+      if (isTableMissingError(error)) {
+        const local = localStorage.getItem('dkpt_partner_capital_entries');
+        return { entries: local ? JSON.parse(local) : [], isLocalFallback: true };
+      }
+      throw error;
+    }
+    return { entries: data || [], isLocalFallback: false };
+  } catch (err) {
+    console.warn('getPartnerCapitalEntries fallback:', err.message);
+    const local = localStorage.getItem('dkpt_partner_capital_entries');
+    return { entries: local ? JSON.parse(local) : [], isLocalFallback: true };
+  }
+}
+
+export async function addPartnerCapitalEntry(payload, isLocalFallback = false) {
+  const rows = (Array.isArray(payload) ? payload : [payload]).map(r => ({
+    entry_date: r.entry_date,
+    partner_name: r.partner_name,
+    entry_type: r.entry_type,
+    direction: r.direction,
+    amount: Number(r.amount) || 0,
+    description: String(r.description || '').trim(),
+    reference_no: r.reference_no ? String(r.reference_no).trim() : null
+  }));
+
+  if (isLocalFallback) {
+    const existing = JSON.parse(localStorage.getItem('dkpt_partner_capital_entries') || '[]');
+    const created = rows.map((r, i) => ({
+      ...r,
+      id: `local_${Date.now()}_${i}`,
+      created_at: new Date().toISOString()
+    }));
+    const merged = [...existing, ...created].sort((a, b) => a.entry_date.localeCompare(b.entry_date));
+    localStorage.setItem('dkpt_partner_capital_entries', JSON.stringify(merged));
+    return created;
+  }
+
+  const { data, error } = await supabase
+    .from('partner_capital_entries')
+    .insert(rows)
+    .select();
+
+  if (error) throw error;
+  return data;
+}
+
+export async function updatePartnerCapitalEntry(id, payload, isLocalFallback = false) {
+  const clean = {
+    entry_date: payload.entry_date,
+    partner_name: payload.partner_name,
+    entry_type: payload.entry_type,
+    direction: payload.direction,
+    amount: Number(payload.amount) || 0,
+    description: String(payload.description || '').trim(),
+    reference_no: payload.reference_no ? String(payload.reference_no).trim() : null
+  };
+
+  if (isLocalFallback || String(id).startsWith('local_')) {
+    const existing = JSON.parse(localStorage.getItem('dkpt_partner_capital_entries') || '[]');
+    const updated = existing.map(item => item.id === id ? { ...item, ...clean } : item);
+    localStorage.setItem('dkpt_partner_capital_entries', JSON.stringify(updated));
+    return true;
+  }
+
+  const { error } = await supabase
+    .from('partner_capital_entries')
+    .update(clean)
+    .eq('id', id);
+
+  if (error) throw error;
+  return true;
+}
+
+export async function deletePartnerCapitalEntry(id, isLocalFallback = false) {
+  if (isLocalFallback || String(id).startsWith('local_')) {
+    const existing = JSON.parse(localStorage.getItem('dkpt_partner_capital_entries') || '[]');
+    const filtered = existing.filter(item => item.id !== id);
+    localStorage.setItem('dkpt_partner_capital_entries', JSON.stringify(filtered));
+    return true;
+  }
+
+  const { error } = await supabase
+    .from('partner_capital_entries')
+    .delete()
+    .eq('id', id);
+
   if (error) throw error;
   return true;
 }

@@ -18,6 +18,7 @@ import ReceiptSheet from './pages/ReceiptSheet';
 import PurchaseRegister from './pages/PurchaseRegister';
 import ProfitAndLoss from './pages/ProfitAndLoss';
 import PartnerSheet from './pages/PartnerSheet';
+import PartnerCapital from './pages/PartnerCapital';
 
 function App() {
   // Simplified auth state for now
@@ -28,6 +29,7 @@ function App() {
   };
 
   const handleLogout = () => {
+    sessionStorage.removeItem('dkpt_capital_unlocked');
     setIsAuthenticated(false);
   };
 
@@ -57,6 +59,7 @@ function App() {
             <Route path="/purchases" element={<PurchaseRegister />} />
             <Route path="/pnl" element={<ProfitAndLoss />} />
             <Route path="/partner" element={<PartnerSheet />} />
+            <Route path="/partner-capital" element={<PartnerCapital />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </main>

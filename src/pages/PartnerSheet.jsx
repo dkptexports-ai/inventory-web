@@ -1,22 +1,25 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { 
-  getPartnerLedger, 
-  getUniquePartners, 
+import {
+  getPartnerLedger,
+  getUniquePartners,
   getAllPartnerMonthlyAdjustments,
-  savePartnerMonthlyAdjustments,
+  addPartnerMonthlyExpense,
+  addPartnerMonthlyExpensesBulk,
+  deletePartnerMonthlyAdjustment,
+  deletePartnerLedgerEntry,
+  savePartnerCarryForward,
   recordPartnerPayment
 } from '../lib/api';
-import { 
-  IndianRupee, 
-  Search, 
-  Calendar, 
-  CalendarDays, 
-  RotateCcw, 
-  Download, 
-  Printer, 
-  Plus, 
-  Trash2, 
-  User, 
+import {
+  Search,
+  Calendar,
+  CalendarDays,
+  RotateCcw,
+  Download,
+  Printer,
+  Plus,
+  Trash2,
+  User,
   FileText,
   AlertCircle,
   CheckCircle2,
@@ -28,11 +31,12 @@ import {
   Receipt,
   CreditCard,
   Building2,
-  Sparkles
+  Sparkles,
+  X
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 
-// Helper to format dates DD-MM-YYYY
+// Format YYYY-MM-DD -> DD-MM-YYYY
 const formatDate = (dateStr) => {
   if (!dateStr) return '-';
   const parts = String(dateStr).split('T')[0].split('-');
@@ -43,7 +47,7 @@ const formatDate = (dateStr) => {
   return `${String(d.getDate()).padStart(2, '0')}-${String(d.getMonth() + 1).padStart(2, '0')}-${d.getFullYear()}`;
 };
 
-// Helper to format Month (YYYY-MM) to string (e.g. October 2026)
+// Format YYYY-MM -> Month Name Year (e.g. October 2026)
 const formatMonthName = (mStr) => {
   if (!mStr) return '';
   const [y, m] = mStr.split('-').map(Number);
@@ -51,28 +55,50 @@ const formatMonthName = (mStr) => {
   return d.toLocaleString('en-IN', { month: 'long', year: 'numeric' });
 };
 
+// Adjacent month helpers (YYYY-MM)
+const getPreviousMonthStr = (mStr) => {
+  if (!mStr) return '';
+  const [y, m] = mStr.split('-').map(Number);
+  const d = new Date(y, m - 2, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+};
+
+const getNextMonthStr = (mStr) => {
+  if (!mStr) return '';
+  const [y, m] = mStr.split('-').map(Number);
+  const d = new Date(y, m, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+};
+
+const isCarryForwardRow = (row) => Boolean(row?.description && row.description.startsWith('C/F:'));
+
 const PartnerSheet = () => {
   // Partner selection
   const [uniquePartners, setUniquePartners] = useState([]);
   const [selectedPartner, setSelectedPartner] = useState('');
-  
+
   // Data states
   const [rawLedgerEntries, setRawLedgerEntries] = useState([]);
   const [rawAdjustments, setRawAdjustments] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
 
-  // View state: null = Level 1 (Scorecard Overview), "YYYY-MM" = Level 2 (Month Detail)
+  // View state: null = Level 1 (Scorecard Overview), "YYYY-MM" = Level 2 (Month Statement)
   const [activeViewMonth, setActiveViewMonth] = useState(null);
 
-  // Month-wise editable fixed rows state for the active month (in-memory)
-  const [monthFixedRows, setMonthFixedRows] = useState([]);
-  const [fixedRowsSnapshot, setFixedRowsSnapshot] = useState([]);
-  const [isFixedDirty, setIsFixedDirty] = useState(false);
-  const [savingFixed, setSavingFixed] = useState(false);
-  const [fixedSuccessMsg, setFixedSuccessMsg] = useState('');
+  // Add Expense / Fixed Item Modal State
+  const [showAddExpenseModal, setShowAddExpenseModal] = useState(false);
+  const [newExpenseDesc, setNewExpenseDesc] = useState('');
+  const [newExpenseAmount, setNewExpenseAmount] = useState('');
+  const [savingExpense, setSavingExpense] = useState(false);
 
-  // Payment Recording State (for recording new payments)
+  // Bottom C/F (Carried Forward) inline editor state for active month
+  const [cfTypeDraft, setCfTypeDraft] = useState('none'); // 'none' | 'short' | 'excess'
+  const [cfAmountDraft, setCfAmountDraft] = useState('');
+  const [savingCf, setSavingCf] = useState(false);
+  const [cfSuccessMsg, setCfSuccessMsg] = useState('');
+
+  // Payment Recording Modal State
   const [showAddPaymentForm, setShowAddPaymentForm] = useState(false);
   const [newPaymentDate, setNewPaymentDate] = useState(new Date().toISOString().split('T')[0]);
   const [newPaymentAmount, setNewPaymentAmount] = useState('');
@@ -80,13 +106,16 @@ const PartnerSheet = () => {
   const [newPaymentTargetMonth, setNewPaymentTargetMonth] = useState('');
   const [savingPayment, setSavingPayment] = useState(false);
 
-  // Receipt to Month Mapping (allows changing target month for ledger receipts)
+  // Deleting busy state
+  const [deletingId, setDeletingId] = useState(null);
+
+  // Receipt to Month Mapping (for ledger receipts)
   const [paymentTargetMap, setPaymentTargetMap] = useState({});
 
-  // Voucher search filter in detail view
+  // Search filter in unified expenses table
   const [voucherSearch, setVoucherSearch] = useState('');
 
-  // Initial load: Fetch partners
+  // Initial load
   useEffect(() => {
     fetchPartners();
   }, []);
@@ -119,7 +148,6 @@ const PartnerSheet = () => {
     }
   };
 
-  // When partner changes: reload all ledger entries & adjustments
   useEffect(() => {
     if (selectedPartner) {
       loadPartnerData(selectedPartner);
@@ -143,23 +171,27 @@ const PartnerSheet = () => {
       setRawAdjustments(adjData || []);
     } catch (err) {
       console.error(err);
-      setError('Failed to load partner details');
+      setError('Failed to load partner statement records.');
     } finally {
       setLoading(false);
     }
   };
 
-  // Extract all distinct months (YYYY-MM) present in transactions or adjustments
+  // Extract all distinct months (YYYY-MM) present in transactions, adjustments, or C/F target months
   const availableMonths = useMemo(() => {
     const set = new Set();
     rawLedgerEntries.forEach(r => {
       if (r.date) set.add(r.date.slice(0, 7));
     });
     rawAdjustments.forEach(a => {
-      if (a.month_year) set.add(a.month_year);
+      if (a.month_year) {
+        set.add(a.month_year);
+        if (isCarryForwardRow(a) && (Number(a.payment) > 0 || Number(a.receipt) > 0)) {
+          set.add(getNextMonthStr(a.month_year));
+        }
+      }
     });
 
-    // Also include current month and last month if not present
     const now = new Date();
     const currM = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
     set.add(currM);
@@ -167,93 +199,154 @@ const PartnerSheet = () => {
     return Array.from(set).sort().reverse();
   }, [rawLedgerEntries, rawAdjustments]);
 
-  // Compute clean, month-by-month scorecard data (Zero Carry Forward)
+  // Compute unified month-by-month scorecards (B/F only if explicitly carried forward from previous month's C/F)
   const monthlyScorecards = useMemo(() => {
     if (!selectedPartner) return [];
 
     return availableMonths.map(month => {
-      // 1. Vouchers for this month (out-of-pocket expenses)
-      const monthVouchers = rawLedgerEntries.filter(r => {
-        return r.date && r.date.startsWith(month) && Number(r.expense) > 0;
-      });
-      const voucherTotal = monthVouchers.reduce((s, r) => s + (Number(r.expense) || 0), 0);
+      const prevMonth = getPreviousMonthStr(month);
+      const nextMonth = getNextMonthStr(month);
 
-      // 2. Fixed Entitlements for this month (Salary, EMI) from adjustments
-      const monthFixed = rawAdjustments.filter(a => {
-        return a.month_year === month && Number(a.payment) > 0;
-      });
-      const fixedTotal = monthFixed.reduce((s, a) => s + (Number(a.payment) || 0), 0);
+      // 1. Top B/F (Brought Forward from immediate previous month's bottom C/F)
+      const prevCfRow = rawAdjustments.find(
+        a => a.month_year === prevMonth && isCarryForwardRow(a)
+      );
+      let bfType = 'none'; // 'none' | 'short' | 'excess'
+      let bfRawAmount = 0;
+      let bfSignedAmount = 0; // impact on current month's payable (+ for short B/F, - for excess B/F)
 
-      // Total Banta Tha (Payable)
-      const totalPayable = voucherTotal + fixedTotal;
+      if (prevCfRow) {
+        if (Number(prevCfRow.receipt) > 0) {
+          bfType = 'short';
+          bfRawAmount = Number(prevCfRow.receipt);
+          bfSignedAmount = bfRawAmount;
+        } else if (Number(prevCfRow.payment) > 0) {
+          bfType = 'excess';
+          bfRawAmount = Number(prevCfRow.payment);
+          bfSignedAmount = -bfRawAmount;
+        }
+      }
 
-      // 3. Payments Paid by Company for this month
-      // a) Ledger receipts mapped to this month
+      // 2. Middle Rows: Unified Expenses (Ledger Vouchers + Monthly Fixed/Custom Adjustments)
+      const monthVouchers = rawLedgerEntries
+        .filter(r => r.date && r.date.startsWith(month) && Number(r.expense) > 0)
+        .map(v => ({
+          id: v.id,
+          source: 'ledger',
+          dateLabel: formatDate(v.date),
+          description: v.description || '-',
+          amount: Number(v.expense) || 0,
+          canDelete: false
+        }));
+
+      const monthAdjustments = rawAdjustments
+        .filter(a => a.month_year === month && !isCarryForwardRow(a) && Number(a.payment) > 0)
+        .map(a => ({
+          id: a.id,
+          source: 'adjustment',
+          dateLabel: 'Monthly / Fixed',
+          description: a.description || 'Monthly Entitlement',
+          amount: Number(a.payment) || 0,
+          canDelete: true
+        }));
+
+      const expenseItems = [...monthVouchers, ...monthAdjustments];
+      const baseExpensesTotal = expenseItems.reduce((s, item) => s + item.amount, 0);
+
+      // 3. Bottom C/F (Carried Forward to next month — explicitly entered at bottom of current month)
+      const currCfRow = rawAdjustments.find(
+        a => a.month_year === month && isCarryForwardRow(a)
+      );
+      let cfType = 'none';
+      let cfRawAmount = 0;
+      let cfSignedAmount = 0; // impact on current month's payable (- for short C/F moved out, + for excess C/F moved out)
+
+      if (currCfRow) {
+        if (Number(currCfRow.receipt) > 0) {
+          cfType = 'short';
+          cfRawAmount = Number(currCfRow.receipt);
+          cfSignedAmount = -cfRawAmount;
+        } else if (Number(currCfRow.payment) > 0) {
+          cfType = 'excess';
+          cfRawAmount = Number(currCfRow.payment);
+          cfSignedAmount = cfRawAmount;
+        }
+      }
+
+      // Gross Net Payable for this month = B/F + Monthly Expenses & Entitlements + C/F Adjustment
+      const totalPayable = bfSignedAmount + baseExpensesTotal + cfSignedAmount;
+
+      // 4. Company Disbursements & Settlements Remitted (Receipts)
       const ledgerReceipts = rawLedgerEntries.filter(r => {
         if (Number(r.receipt) <= 0) return false;
         const targetMonth = paymentTargetMap[r.id] || r.settlement_month || (r.date ? r.date.slice(0, 7) : '');
         return targetMonth === month;
       });
-      const ledgerPaidTotal = ledgerReceipts.reduce((s, r) => s + (Number(r.receipt) || 0), 0);
 
-      // b) Direct payments recorded in adjustments for this month
-      const adjReceipts = rawAdjustments.filter(a => {
-        return a.month_year === month && Number(a.receipt) > 0;
-      });
-      const adjPaidTotal = adjReceipts.reduce((s, a) => s + (Number(a.receipt) || 0), 0);
+      const adjReceipts = rawAdjustments.filter(
+        a => a.month_year === month && !isCarryForwardRow(a) && Number(a.receipt) > 0
+      );
 
-      const totalPaid = ledgerPaidTotal + adjPaidTotal;
+      const payments = [
+        ...ledgerReceipts.map(r => ({
+          id: r.id,
+          source: 'ledger',
+          date: r.date,
+          description: r.description || 'Reimbursement / Remittance',
+          amount: Number(r.receipt) || 0
+        })),
+        ...adjReceipts.map(a => ({
+          id: a.id,
+          source: 'adjustment',
+          date: a.created_at ? a.created_at.split('T')[0] : '',
+          description: a.description || 'Disbursement',
+          amount: Number(a.receipt) || 0
+        }))
+      ];
+
+      const totalPaid = payments.reduce((s, p) => s + p.amount, 0);
       const netBalance = totalPayable - totalPaid;
 
       return {
         month,
         monthName: formatMonthName(month),
-        voucherCount: monthVouchers.length,
-        voucherTotal,
-        fixedTotal,
+        prevMonthName: formatMonthName(prevMonth),
+        nextMonthName: formatMonthName(nextMonth),
+        bfType,
+        bfRawAmount,
+        bfSignedAmount,
+        cfType,
+        cfRawAmount,
+        cfSignedAmount,
+        expenseCount: expenseItems.length,
+        expenseItems,
+        fixedAdjustmentCount: monthAdjustments.length,
+        fixedAdjustmentsRaw: rawAdjustments.filter(
+          a => a.month_year === month && !isCarryForwardRow(a) && Number(a.payment) > 0
+        ),
+        baseExpensesTotal,
         totalPayable,
         totalPaid,
         netBalance,
         status: netBalance === 0 ? 'settled' : (netBalance > 0 ? 'pending' : 'advance'),
-        vouchers: monthVouchers,
-        fixedItems: monthFixed,
-        payments: [
-          ...ledgerReceipts.map(r => ({
-            id: r.id,
-            source: 'ledger',
-            date: r.date,
-            description: r.description || 'Reimbursement / Payment',
-            amount: Number(r.receipt) || 0
-          })),
-          ...adjReceipts.map(a => ({
-            id: a.id,
-            source: 'adjustment',
-            date: a.created_at ? a.created_at.split('T')[0] : '',
-            description: a.description || 'Payment',
-            amount: Number(a.receipt) || 0
-          }))
-        ]
+        payments
       };
     });
   }, [selectedPartner, availableMonths, rawLedgerEntries, rawAdjustments, paymentTargetMap]);
 
-  // Overall totals across all months
+  // Overall summary across all periods
   const overallSummary = useMemo(() => {
-    let vouchers = 0;
-    let fixed = 0;
-    let payable = 0;
+    let expenses = 0;
     let paid = 0;
     let pending = 0;
 
     monthlyScorecards.forEach(m => {
-      vouchers += m.voucherTotal;
-      fixed += m.fixedTotal;
-      payable += m.totalPayable;
+      expenses += m.baseExpensesTotal;
       paid += m.totalPaid;
       if (m.netBalance > 0) pending += m.netBalance;
     });
 
-    return { vouchers, fixed, payable, paid, pending };
+    return { expenses, paid, pending };
   }, [monthlyScorecards]);
 
   // Active month scorecard item
@@ -262,102 +355,144 @@ const PartnerSheet = () => {
     return monthlyScorecards.find(m => m.month === activeViewMonth) || null;
   }, [activeViewMonth, monthlyScorecards]);
 
-  // When activeViewMonth opens, load its fixed items into the editable state
+  // Sync C/F inline draft whenever active month updates
   useEffect(() => {
-    if (activeViewMonth && currentMonthData) {
-      const existing = currentMonthData.fixedItems.map(f => ({
-        id: f.id,
-        description: f.description || '',
-        payment: Number(f.payment) > 0 ? String(f.payment) : '',
-        receipt: Number(f.receipt) > 0 ? String(f.receipt) : ''
-      }));
-
-      // If empty, look if there's any previous month with fixed items to suggest auto-fill
-      if (existing.length > 0) {
-        setMonthFixedRows(existing);
-        setFixedRowsSnapshot(JSON.parse(JSON.stringify(existing)));
-      } else {
-        const defaultRows = [
-          { id: `salary_${Date.now()}`, description: 'Monthly Salary', payment: '', receipt: '' },
-          { id: `emi_${Date.now()}`, description: 'Car / Vehicle EMI', payment: '', receipt: '' }
-        ];
-        setMonthFixedRows(defaultRows);
-        setFixedRowsSnapshot(JSON.parse(JSON.stringify(defaultRows)));
-      }
-      setIsFixedDirty(false);
-      setFixedSuccessMsg('');
+    if (currentMonthData) {
+      setCfTypeDraft(currentMonthData.cfType || 'none');
+      setCfAmountDraft(currentMonthData.cfRawAmount > 0 ? String(currentMonthData.cfRawAmount) : '');
+      setCfSuccessMsg('');
     }
-  }, [activeViewMonth, currentMonthData]);
+  }, [currentMonthData]);
 
-  // Smart feature: Auto-fill fixed items from the closest previous month that has fixed data
-  const handleAutoFillFromPrevious = () => {
-    // Find the latest month before activeViewMonth that had fixed items
-    const prevScorecard = monthlyScorecards.find(m => m.month !== activeViewMonth && m.fixedItems.length > 0);
-    if (prevScorecard && prevScorecard.fixedItems.length > 0) {
-      const cloned = prevScorecard.fixedItems.map(f => ({
-        id: `clone_${Date.now()}_${Math.random()}`,
-        description: f.description,
-        payment: String(f.payment),
-        receipt: ''
-      }));
-      setMonthFixedRows(cloned);
-      setIsFixedDirty(true);
-    } else {
-      alert('No previous month fixed data found to copy.');
+  // Filtered middle expense items
+  const filteredExpenseItems = useMemo(() => {
+    if (!currentMonthData) return [];
+    if (!voucherSearch.trim()) return currentMonthData.expenseItems;
+    const q = voucherSearch.toLowerCase();
+    return currentMonthData.expenseItems.filter(item =>
+      (item.description && item.description.toLowerCase().includes(q)) ||
+      (item.dateLabel && item.dateLabel.toLowerCase().includes(q)) ||
+      String(item.amount).includes(q)
+    );
+  }, [currentMonthData, voucherSearch]);
+
+  // Add Expense / Fixed Item Handler
+  const handleAddMonthlyExpense = async (e) => {
+    e.preventDefault();
+    if (!newExpenseDesc.trim()) {
+      alert('Please enter an expense or entitlement description.');
+      return;
     }
-  };
+    if (!newExpenseAmount || Number(newExpenseAmount) <= 0) {
+      alert('Please enter a valid positive amount.');
+      return;
+    }
 
-  // Fixed rows handlers
-  const handleAddFixedRow = () => {
-    setMonthFixedRows([
-      ...monthFixedRows,
-      { id: `new_${Date.now()}`, description: '', payment: '', receipt: '' }
-    ]);
-    setIsFixedDirty(true);
-  };
-
-  const handleUpdateFixedRow = (id, field, value) => {
-    setMonthFixedRows(monthFixedRows.map(r => r.id === id ? { ...r, [field]: value } : r));
-    setIsFixedDirty(true);
-  };
-
-  const handleRemoveFixedRow = (id) => {
-    setMonthFixedRows(monthFixedRows.filter(r => r.id !== id));
-    setIsFixedDirty(true);
-  };
-
-  const handleDiscardFixedEdits = () => {
-    setMonthFixedRows(JSON.parse(JSON.stringify(fixedRowsSnapshot)));
-    setIsFixedDirty(false);
-  };
-
-  const handleSaveFixedRows = async () => {
-    if (!selectedPartner || !activeViewMonth) return;
     try {
-      setSavingFixed(true);
-      await savePartnerMonthlyAdjustments(selectedPartner, activeViewMonth, monthFixedRows);
+      setSavingExpense(true);
+      await addPartnerMonthlyExpense({
+        partnerName: selectedPartner,
+        monthYear: activeViewMonth,
+        description: newExpenseDesc.trim(),
+        amount: newExpenseAmount
+      });
       await loadPartnerData(selectedPartner);
-      setIsFixedDirty(false);
-      setFixedSuccessMsg(`Fixed details for ${formatMonthName(activeViewMonth)} saved successfully!`);
-      setTimeout(() => setFixedSuccessMsg(''), 4000);
+      setShowAddExpenseModal(false);
+      setNewExpenseDesc('');
+      setNewExpenseAmount('');
     } catch (err) {
       console.error(err);
-      alert('Failed to save fixed details: ' + (err.message || 'Error'));
+      alert('Failed to add expense item: ' + (err.message || 'Error'));
     } finally {
-      setSavingFixed(false);
+      setSavingExpense(false);
     }
   };
 
-  // Payment Recording
+  // Auto-fill Fixed Salary/EMI from previous available month
+  const handleAutoFillFromPrevious = async () => {
+    const prevWithFixed = monthlyScorecards.find(
+      m => m.month !== activeViewMonth && m.fixedAdjustmentCount > 0
+    );
+    if (!prevWithFixed) {
+      alert('No previous settlement period contains Salary / EMI items to copy.');
+      return;
+    }
+    const itemsToCopy = prevWithFixed.fixedAdjustmentsRaw.map(f => ({
+      description: f.description,
+      amount: Number(f.payment) || 0
+    }));
+    if (!window.confirm(`Copy ${itemsToCopy.length} fixed item(s) from ${prevWithFixed.monthName} into ${currentMonthData.monthName}?`)) {
+      return;
+    }
+    try {
+      setSavingExpense(true);
+      await addPartnerMonthlyExpensesBulk(selectedPartner, activeViewMonth, itemsToCopy);
+      await loadPartnerData(selectedPartner);
+    } catch (err) {
+      console.error(err);
+      alert('Failed to copy previous fixed items: ' + (err.message || 'Error'));
+    } finally {
+      setSavingExpense(false);
+    }
+  };
+
+  // Delete an expense/fixed item from partner_monthly_adjustments
+  const handleDeleteMonthlyExpense = async (item) => {
+    if (!window.confirm(`Delete "${item.description}" (₹ ${item.amount.toLocaleString('en-IN')}) from ${currentMonthData.monthName}?`)) {
+      return;
+    }
+    try {
+      setDeletingId(item.id);
+      await deletePartnerMonthlyAdjustment(item.id);
+      await loadPartnerData(selectedPartner);
+    } catch (err) {
+      console.error(err);
+      alert('Failed to delete expense entry: ' + (err.message || 'Error'));
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  // Save Bottom C/F (Carried Forward to Next Month)
+  const handleSaveCarryForward = async () => {
+    if (!selectedPartner || !activeViewMonth) return;
+    if (cfTypeDraft !== 'none' && (!cfAmountDraft || Number(cfAmountDraft) <= 0)) {
+      alert('Please enter a valid C/F amount greater than 0, or choose "None".');
+      return;
+    }
+    try {
+      setSavingCf(true);
+      await savePartnerCarryForward({
+        partnerName: selectedPartner,
+        monthYear: activeViewMonth,
+        cfType: cfTypeDraft,
+        amount: cfTypeDraft === 'none' ? 0 : Number(cfAmountDraft)
+      });
+      await loadPartnerData(selectedPartner);
+      setCfSuccessMsg(
+        cfTypeDraft === 'none'
+          ? 'Carry-forward cleared.'
+          : `Saved C/F to ${currentMonthData.nextMonthName} successfully.`
+      );
+      setTimeout(() => setCfSuccessMsg(''), 4000);
+    } catch (err) {
+      console.error(err);
+      alert('Failed to save Carry Forward: ' + (err.message || 'Error'));
+    } finally {
+      setSavingCf(false);
+    }
+  };
+
+  // Record Disbursement (Receipt) Handler
   const handleSavePayment = async (e) => {
     e.preventDefault();
     if (!newPaymentAmount || Number(newPaymentAmount) <= 0) {
-      alert('Please enter a valid payment amount.');
+      alert('Please enter a valid disbursement amount.');
       return;
     }
     const target = newPaymentTargetMonth || activeViewMonth;
     if (!target) {
-      alert('Please select a target settlement month.');
+      alert('Please select a target settlement period.');
       return;
     }
 
@@ -375,114 +510,151 @@ const PartnerSheet = () => {
       setShowAddPaymentForm(false);
       setNewPaymentAmount('');
       setNewPaymentMode('');
-      alert(`Payment of ₹${Number(newPaymentAmount).toLocaleString('en-IN')} successfully recorded for ${formatMonthName(target)}!`);
+      alert(`Disbursement of ₹${Number(newPaymentAmount).toLocaleString('en-IN')} recorded for ${formatMonthName(target)}.`);
     } catch (err) {
       console.error(err);
-      alert('Failed to record payment: ' + (err.message || 'Error'));
+      alert('Failed to record disbursement: ' + (err.message || 'Error'));
     } finally {
       setSavingPayment(false);
     }
   };
 
-  // Excel Export for a specific month
+  // Delete Disbursement / Receipt Entry Handler
+  const handleDeleteDisbursement = async (p) => {
+    const sourceLabel = p.source === 'ledger' ? 'Partner Ledger' : 'Monthly Settlement';
+    if (!window.confirm(
+      `Are you sure you want to permanently delete this ${sourceLabel} disbursement?\n\n` +
+      `Date: ${formatDate(p.date)}\n` +
+      `Details: ${p.description}\n` +
+      `Amount: ₹ ${p.amount.toLocaleString('en-IN')}`
+    )) {
+      return;
+    }
+
+    try {
+      setDeletingId(p.id);
+      if (p.source === 'adjustment') {
+        await deletePartnerMonthlyAdjustment(p.id);
+      } else {
+        await deletePartnerLedgerEntry(p.id);
+      }
+      await loadPartnerData(selectedPartner);
+    } catch (err) {
+      console.error(err);
+      alert('Failed to delete disbursement entry: ' + (err.message || 'Error'));
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  // Excel Export for a specific month (Unified 2-Section Layout)
   const exportMonthToExcel = (scorecard) => {
     if (!scorecard) return;
 
     const wsData = [
-      ['DKPT TEXTILE & APPARELS'],
+      ['DKPT EXPORTS PVT LTD'],
       [`Partner Monthly Settlement Statement - ${selectedPartner}`],
-      [`Settlement Month: ${scorecard.monthName} (${scorecard.month})`],
-      [`Generated On: ${new Date().toLocaleDateString('en-IN')}`],
+      [`Settlement Period: ${scorecard.monthName} (${scorecard.month})`],
+      [`Generated On: ${new Date().toLocaleDateString('en-IN')} ${new Date().toLocaleTimeString('en-IN')}`],
       [],
-      ['1. FIXED MONTHLY ENTITLEMENTS (Salary & EMI)'],
-      ['Item Description', 'Amount Payable (₹)']
+      ['1. OPERATING EXPENSES & MONTHLY ENTITLEMENTS'],
+      ['Date / Category', 'Description / Expense Head', 'Amount (₹)']
     ];
 
-    if (scorecard.fixedItems.length === 0) {
-      wsData.push(['No fixed entitlements recorded', 0]);
+    // Top B/F row
+    const bfDesc = scorecard.bfType === 'short'
+      ? `Add: B/F from ${scorecard.prevMonthName} (Short / Due Brought Forward)`
+      : (scorecard.bfType === 'excess'
+          ? `Less: B/F from ${scorecard.prevMonthName} (Excess Paid Brought Forward)`
+          : `B/F from ${scorecard.prevMonthName} (Nil)`);
+    wsData.push(['B/F (Opening)', bfDesc, scorecard.bfSignedAmount]);
+
+    // Middle expense rows
+    if (scorecard.expenseItems.length === 0) {
+      wsData.push(['-', 'No operating expenses or entitlements recorded', 0]);
     } else {
-      scorecard.fixedItems.forEach(f => {
-        wsData.push([f.description, Number(f.payment) || 0]);
+      scorecard.expenseItems.forEach(item => {
+        wsData.push([item.dateLabel, item.description, item.amount]);
       });
     }
-    wsData.push(['Subtotal Fixed Entitlements', scorecard.fixedTotal]);
+
+    // Bottom C/F row
+    const cfDesc = scorecard.cfType === 'short'
+      ? `Less: C/F to ${scorecard.nextMonthName} (Short / Due Carried Forward)`
+      : (scorecard.cfType === 'excess'
+          ? `Add: C/F to ${scorecard.nextMonthName} (Excess Paid Carried Forward)`
+          : `C/F to ${scorecard.nextMonthName} (Nil)`);
+    wsData.push(['C/F (Closing)', cfDesc, scorecard.cfSignedAmount]);
+
+    wsData.push(['Net Operating Expenses & Entitlements (After B/F & C/F)', '', scorecard.totalPayable]);
     wsData.push([]);
 
-    wsData.push(['2. OUT-OF-POCKET EXPENSES (VOUCHERS)']);
-    wsData.push(['Date', 'Description / Voucher', 'Amount (₹)']);
-    if (scorecard.vouchers.length === 0) {
-      wsData.push(['-', 'No expense vouchers', 0]);
-    } else {
-      scorecard.vouchers.forEach(v => {
-        wsData.push([formatDate(v.date), v.description || '-', Number(v.expense) || 0]);
-      });
-    }
-    wsData.push(['Subtotal Expense Vouchers', `${scorecard.voucherCount} vouchers`, scorecard.voucherTotal]);
-    wsData.push([]);
-
-    wsData.push(['3. PAYMENTS & REIMBURSEMENTS (PAID BY COMPANY)']);
-    wsData.push(['Payment Date', 'Details / Mode', 'Amount Paid (₹)']);
+    wsData.push(['2. COMPANY DISBURSEMENTS & SETTLEMENTS REMITTED']);
+    wsData.push(['Disbursement Date', 'Payment Mode / Bank Reference', 'Amount Remitted (₹)']);
     if (scorecard.payments.length === 0) {
-      wsData.push(['-', 'No payments recorded for this month', 0]);
+      wsData.push(['-', 'No disbursements remitted for this period', 0]);
     } else {
       scorecard.payments.forEach(p => {
         wsData.push([formatDate(p.date), p.description, p.amount]);
       });
     }
-    wsData.push(['Subtotal Payments Made', '-', scorecard.totalPaid]);
+    wsData.push(['Subtotal Disbursements Remitted', '', scorecard.totalPaid]);
     wsData.push([]);
 
     wsData.push(['=============================================']);
-    wsData.push(['TOTAL PAYABLE (Fixed + Vouchers)', scorecard.totalPayable]);
-    wsData.push(['TOTAL PAID BY COMPANY', scorecard.totalPaid]);
+    wsData.push(['NET AMOUNT PAYABLE (Expenses + B/F + C/F)', scorecard.totalPayable]);
+    wsData.push(['TOTAL DISBURSED BY COMPANY', scorecard.totalPaid]);
     wsData.push([
-      scorecard.netBalance > 0 ? 'NET PENDING (COMPANY TO PAY)' : (scorecard.netBalance === 0 ? 'STATUS: FULLY SETTLED' : 'EXCESS PAID (ADVANCE)'),
+      scorecard.netBalance > 0
+        ? 'NET BALANCE PAYABLE (DUE TO PARTNER)'
+        : (scorecard.netBalance === 0 ? 'SETTLEMENT STATUS: FULLY SETTLED' : 'NET ADVANCE BALANCE (EXCESS REMITTED)'),
       Math.abs(scorecard.netBalance)
     ]);
+    wsData.push([]);
+    wsData.push(['Signatures:']);
+    wsData.push([`Partner Signature: ${selectedPartner}`, '', 'Authorized Signatory: RAJIV PAL (For DKPT EXPORTS PVT LTD)']);
 
     const ws = XLSX.utils.aoa_to_sheet(wsData);
     const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Monthly Settlement");
-    XLSX.writeFile(wb, `${selectedPartner}_${scorecard.month}_Settlement.xlsx`);
+    XLSX.utils.book_append_sheet(wb, ws, 'Monthly Settlement');
+    const safePartner = selectedPartner ? selectedPartner.replace(/\s+/g, '_') : 'Partner';
+    XLSX.writeFile(wb, `DKPT_EXPORTS_${safePartner}_${scorecard.month}_Settlement.xlsx`);
   };
 
-  // Filter vouchers by search
-  const filteredMonthVouchers = useMemo(() => {
-    if (!currentMonthData) return [];
-    if (!voucherSearch.trim()) return currentMonthData.vouchers;
-    const q = voucherSearch.toLowerCase();
-    return currentMonthData.vouchers.filter(v => 
-      (v.description && v.description.toLowerCase().includes(q)) ||
-      (v.date && v.date.includes(q)) ||
-      String(v.expense).includes(q)
-    );
-  }, [currentMonthData, voucherSearch]);
+  // Dedicated Print / Save as PDF handler
+  const handlePrintOrPDF = () => {
+    const originalTitle = document.title;
+    const safePartner = selectedPartner ? selectedPartner.replace(/\s+/g, '_') : 'Partner';
+    const safeMonth = currentMonthData?.month || 'Period';
+    document.title = `DKPT_EXPORTS_${safePartner}_Settlement_${safeMonth}`;
+    window.print();
+    setTimeout(() => {
+      document.title = originalTitle;
+    }, 1500);
+  };
 
   return (
-    <div style={{ maxWidth: '1280px', margin: '0 auto', paddingBottom: '3rem' }}>
-      
+    <div className="partner-sheet-container" style={{ maxWidth: '1280px', margin: '0 auto', paddingBottom: '3rem' }}>
+
       {/* ========================================================================= */}
       {/* MAIN TOP BAR (PARTNER SELECTOR & REFRESH)                                */}
       {/* ========================================================================= */}
       <div className="glass-card no-print" style={{ marginBottom: '1.25rem', padding: '1rem 1.25rem', background: '#ffffff', border: '1px solid #e2e8f0' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
-              <div style={{ width: '38px', height: '38px', borderRadius: '10px', background: 'linear-gradient(135deg, #1e40af 0%, #3b82f6 100%)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#fff' }}>
-                <Building2 size={20} />
-              </div>
-              <div>
-                <h1 style={{ fontSize: '1.25rem', fontWeight: 800, color: '#0f172a', margin: 0, letterSpacing: '-0.02em' }}>
-                  Partners Settlement & Ledger Statement
-                </h1>
-                <p style={{ fontSize: '0.8rem', color: '#64748b', margin: '0.15rem 0 0 0' }}>
-                  Month-wise zero-carryforward settlement, expense vouchers & remuneration
-                </p>
-              </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+            <div style={{ width: '38px', height: '38px', borderRadius: '10px', background: 'linear-gradient(135deg, #1e40af 0%, #3b82f6 100%)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#fff' }}>
+              <Building2 size={20} />
+            </div>
+            <div>
+              <h1 style={{ fontSize: '1.25rem', fontWeight: 800, color: '#0f172a', margin: 0, letterSpacing: '-0.02em' }}>
+                Partners Settlement & Ledger Statement
+              </h1>
+              <p style={{ fontSize: '0.8rem', color: '#64748b', margin: '0.15rem 0 0 0' }}>
+                DKPT EXPORTS PVT LTD — Unified monthly operating expenses, entitlements & disbursements
+              </p>
             </div>
           </div>
 
-          {/* Partner Selector */}
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', background: '#f8fafc', padding: '0.35rem 0.75rem', borderRadius: '0.5rem', border: '1px solid #cbd5e1' }}>
               <User size={16} style={{ color: '#2563eb' }} />
@@ -491,7 +663,7 @@ const PartnerSheet = () => {
                 value={selectedPartner}
                 onChange={(e) => {
                   setSelectedPartner(e.target.value);
-                  setActiveViewMonth(null); // Return to summary when changing partner
+                  setActiveViewMonth(null);
                 }}
                 style={{
                   border: 'none',
@@ -525,7 +697,6 @@ const PartnerSheet = () => {
         </div>
       </div>
 
-      {/* Loading & Error States */}
       {loading && !rawLedgerEntries.length && (
         <div style={{ textAlign: 'center', padding: '4rem 1rem', color: '#64748b' }}>
           <RotateCcw size={32} className="animate-spin" style={{ margin: '0 auto 1rem auto', color: '#2563eb' }} />
@@ -543,57 +714,54 @@ const PartnerSheet = () => {
       {!loading && selectedPartner && (
         <>
           {/* ========================================================================= */}
-          {/* LEVEL 1: EXECUTIVE MASTER MONTHLY SCORECARD (WHEN NO MONTH IS EXPANDED)  */}
+          {/* LEVEL 1: EXECUTIVE MASTER MONTHLY SCORECARD                              */}
           {/* ========================================================================= */}
           {activeViewMonth === null ? (
             <div>
-              {/* Top Executive Summary Cards */}
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '1rem', marginBottom: '1.5rem' }}>
+              {/* 3 Executive Summary Cards */}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '1rem', marginBottom: '1.5rem' }}>
                 <div className="glass-card" style={{ padding: '1.15rem', background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '0.75rem' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-                    <span style={{ fontSize: '0.8rem', fontWeight: 600, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Total Vouchers</span>
+                    <span style={{ fontSize: '0.8rem', fontWeight: 600, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                      Total Operating Expenses & Entitlements
+                    </span>
                     <Receipt size={18} style={{ color: '#6366f1' }} />
                   </div>
                   <div style={{ fontSize: '1.5rem', fontWeight: 800, color: '#1e293b', marginTop: '0.5rem' }}>
-                    ₹ {overallSummary.vouchers.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                    ₹ {overallSummary.expenses.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
                   </div>
-                  <p style={{ fontSize: '0.75rem', color: '#94a3b8', margin: '0.2rem 0 0 0' }}>All months bills paid by partner</p>
+                  <p style={{ fontSize: '0.75rem', color: '#94a3b8', margin: '0.2rem 0 0 0' }}>
+                    Combined vouchers, salary, EMI & monthly entitlements
+                  </p>
                 </div>
 
                 <div className="glass-card" style={{ padding: '1.15rem', background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '0.75rem' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-                    <span style={{ fontSize: '0.8rem', fontWeight: 600, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Fixed Remuneration</span>
-                    <Calendar size={18} style={{ color: '#0ea5e9' }} />
-                  </div>
-                  <div style={{ fontSize: '1.5rem', fontWeight: 800, color: '#1e293b', marginTop: '0.5rem' }}>
-                    ₹ {overallSummary.fixed.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
-                  </div>
-                  <p style={{ fontSize: '0.75rem', color: '#94a3b8', margin: '0.2rem 0 0 0' }}>Salary & Vehicle EMI entitlements</p>
-                </div>
-
-                <div className="glass-card" style={{ padding: '1.15rem', background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '0.75rem' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-                    <span style={{ fontSize: '0.8rem', fontWeight: 600, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Total Paid by Company</span>
+                    <span style={{ fontSize: '0.8rem', fontWeight: 600, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                      Total Disbursed by Company
+                    </span>
                     <CheckCircle2 size={18} style={{ color: '#16a34a' }} />
                   </div>
                   <div style={{ fontSize: '1.5rem', fontWeight: 800, color: '#16a34a', marginTop: '0.5rem' }}>
                     ₹ {overallSummary.paid.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
                   </div>
-                  <p style={{ fontSize: '0.75rem', color: '#94a3b8', margin: '0.2rem 0 0 0' }}>Settlements & reimbursements paid</p>
+                  <p style={{ fontSize: '0.75rem', color: '#94a3b8', margin: '0.2rem 0 0 0' }}>
+                    Remittances & reimbursements disbursed
+                  </p>
                 </div>
 
                 <div className="glass-card" style={{ padding: '1.15rem', background: overallSummary.pending > 0 ? '#fff1f2' : '#f0fdf4', border: `1px solid ${overallSummary.pending > 0 ? '#fecdd3' : '#bbf7d0'}`, borderRadius: '0.75rem' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
                     <span style={{ fontSize: '0.8rem', fontWeight: 700, color: overallSummary.pending > 0 ? '#e11d48' : '#166534', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                      {overallSummary.pending > 0 ? 'Net Pending Dena Hai' : 'All Settled'}
+                      {overallSummary.pending > 0 ? 'Net Balance Payable' : 'Nil Balance'}
                     </span>
                     <AlertCircle size={18} style={{ color: overallSummary.pending > 0 ? '#e11d48' : '#166534' }} />
                   </div>
                   <div style={{ fontSize: '1.5rem', fontWeight: 800, color: overallSummary.pending > 0 ? '#e11d48' : '#166534', marginTop: '0.5rem' }}>
                     ₹ {overallSummary.pending.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
                   </div>
-                  <p style={{ fontSize: '0.75rem', color: overallSummary.pending > 0 ? '#fb7185' : '#86efac', margin: '0.2rem 0 0 0' }}>
-                    {overallSummary.pending > 0 ? 'Firm owes partner' : 'No outstanding dues'}
+                  <p style={{ fontSize: '0.75rem', color: overallSummary.pending > 0 ? '#fb7185' : '#15803d', margin: '0.2rem 0 0 0' }}>
+                    {overallSummary.pending > 0 ? 'Outstanding due to partner' : 'All accounts fully settled'}
                   </p>
                 </div>
               </div>
@@ -607,7 +775,7 @@ const PartnerSheet = () => {
                       Month-by-Month Executive Settlement Scorecard
                     </h2>
                     <p style={{ fontSize: '0.8rem', color: '#64748b', margin: '0.2rem 0 0 0' }}>
-                      Zero Carry-Forward: Har mahina bilkul alag aur swatantra hai. Click karke detail dekhein.
+                      Independent monthly accounts — B/F applies only when C/F is explicitly recorded in the prior period.
                     </p>
                   </div>
 
@@ -620,7 +788,7 @@ const PartnerSheet = () => {
                     }}
                     style={{ fontSize: '0.825rem', padding: '0.4rem 0.85rem', display: 'flex', alignItems: 'center', gap: '0.4rem' }}
                   >
-                    <Plus size={15} /> Record Payment to Partner
+                    <Plus size={15} /> Record Partner Disbursement
                   </button>
                 </div>
 
@@ -628,12 +796,13 @@ const PartnerSheet = () => {
                   <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
                     <thead>
                       <tr style={{ background: '#1e3a8a', color: '#ffffff' }}>
-                        <th style={{ padding: '0.75rem 1rem', fontWeight: 700, fontSize: '0.85rem' }}>Mahina (Month)</th>
-                        <th style={{ padding: '0.75rem 1rem', textAlign: 'right', fontWeight: 700, fontSize: '0.85rem' }}>Vouchers (Expenses ₹)</th>
-                        <th style={{ padding: '0.75rem 1rem', textAlign: 'right', fontWeight: 700, fontSize: '0.85rem' }}>Fixed (Salary + EMI ₹)</th>
-                        <th style={{ padding: '0.75rem 1rem', textAlign: 'right', fontWeight: 700, fontSize: '0.85rem', background: '#172554' }}>Total Banta Tha (Payable ₹)</th>
-                        <th style={{ padding: '0.75rem 1rem', textAlign: 'right', fontWeight: 700, fontSize: '0.85rem', color: '#86efac' }}>Company Ne Diya (Paid ₹)</th>
-                        <th style={{ padding: '0.75rem 1rem', textAlign: 'center', fontWeight: 700, fontSize: '0.85rem' }}>Status</th>
+                        <th style={{ padding: '0.75rem 1rem', fontWeight: 700, fontSize: '0.85rem' }}>Settlement Period</th>
+                        <th style={{ padding: '0.75rem 1rem', textAlign: 'right', fontWeight: 700, fontSize: '0.85rem' }}>B/F (Prev ₹)</th>
+                        <th style={{ padding: '0.75rem 1rem', textAlign: 'right', fontWeight: 700, fontSize: '0.85rem' }}>Expenses & Fixed (₹)</th>
+                        <th style={{ padding: '0.75rem 1rem', textAlign: 'right', fontWeight: 700, fontSize: '0.85rem' }}>C/F (Next ₹)</th>
+                        <th style={{ padding: '0.75rem 1rem', textAlign: 'right', fontWeight: 700, fontSize: '0.85rem', background: '#172554' }}>Net Payable (₹)</th>
+                        <th style={{ padding: '0.75rem 1rem', textAlign: 'right', fontWeight: 700, fontSize: '0.85rem', color: '#86efac' }}>Total Disbursed (₹)</th>
+                        <th style={{ padding: '0.75rem 1rem', textAlign: 'center', fontWeight: 700, fontSize: '0.85rem' }}>Settlement Status</th>
                         <th style={{ padding: '0.75rem 1rem', textAlign: 'center', fontWeight: 700, fontSize: '0.85rem' }}>Action</th>
                       </tr>
                     </thead>
@@ -650,8 +819,8 @@ const PartnerSheet = () => {
                               cursor: 'pointer',
                               transition: 'background 0.15s ease'
                             }}
-                            onMouseEnter={(e) => e.currentTarget.style.background = '#f1f5f9'}
-                            onMouseLeave={(e) => e.currentTarget.style.background = isEven ? '#ffffff' : '#f8fafc'}
+                            onMouseEnter={(e) => { e.currentTarget.style.background = '#f1f5f9'; }}
+                            onMouseLeave={(e) => { e.currentTarget.style.background = isEven ? '#ffffff' : '#f8fafc'; }}
                           >
                             <td style={{ padding: '0.85rem 1rem', fontWeight: 700, color: '#0f172a' }}>
                               <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
@@ -660,13 +829,21 @@ const PartnerSheet = () => {
                               </div>
                             </td>
 
-                            <td style={{ padding: '0.85rem 1rem', textAlign: 'right', fontWeight: 600, color: '#475569' }}>
-                              ₹ {sc.voucherTotal.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
-                              <div style={{ fontSize: '0.7rem', color: '#94a3b8' }}>{sc.voucherCount} vouchers</div>
+                            <td style={{ padding: '0.85rem 1rem', textAlign: 'right', fontWeight: 600, color: sc.bfSignedAmount === 0 ? '#94a3b8' : (sc.bfSignedAmount > 0 ? '#b91c1c' : '#0369a1') }}>
+                              {sc.bfSignedAmount === 0
+                                ? '-'
+                                : `${sc.bfSignedAmount > 0 ? '+' : '-'} ₹ ${Math.abs(sc.bfSignedAmount).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`}
                             </td>
 
-                            <td style={{ padding: '0.85rem 1rem', textAlign: 'right', fontWeight: 600, color: '#0284c7' }}>
-                              {sc.fixedTotal > 0 ? `₹ ${sc.fixedTotal.toLocaleString('en-IN', { maximumFractionDigits: 2 })}` : '-'}
+                            <td style={{ padding: '0.85rem 1rem', textAlign: 'right', fontWeight: 600, color: '#475569' }}>
+                              ₹ {sc.baseExpensesTotal.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                              <div style={{ fontSize: '0.7rem', color: '#94a3b8' }}>{sc.expenseCount} items</div>
+                            </td>
+
+                            <td style={{ padding: '0.85rem 1rem', textAlign: 'right', fontWeight: 600, color: sc.cfSignedAmount === 0 ? '#94a3b8' : '#7c3aed' }}>
+                              {sc.cfSignedAmount === 0
+                                ? '-'
+                                : `${sc.cfSignedAmount > 0 ? '+' : '-'} ₹ ${Math.abs(sc.cfSignedAmount).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`}
                             </td>
 
                             <td style={{ padding: '0.85rem 1rem', textAlign: 'right', fontWeight: 800, color: '#1e3a8a', fontSize: '0.95rem' }}>
@@ -680,17 +857,17 @@ const PartnerSheet = () => {
                             <td style={{ padding: '0.85rem 1rem', textAlign: 'center' }}>
                               {sc.status === 'settled' && (
                                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem', padding: '0.25rem 0.65rem', borderRadius: '1rem', background: '#dcfce7', color: '#15803d', fontSize: '0.75rem', fontWeight: 700 }}>
-                                  <CheckCircle2 size={13} /> Clear (Settled)
+                                  <CheckCircle2 size={13} /> Fully Settled
                                 </span>
                               )}
                               {sc.status === 'pending' && (
                                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem', padding: '0.25rem 0.65rem', borderRadius: '1rem', background: '#fee2e2', color: '#b91c1c', fontSize: '0.75rem', fontWeight: 700 }}>
-                                  <Clock size={13} /> ₹ {sc.netBalance.toLocaleString('en-IN', { maximumFractionDigits: 2 })} Dena Hai
+                                  <Clock size={13} /> Due: ₹ {sc.netBalance.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
                                 </span>
                               )}
                               {sc.status === 'advance' && (
                                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem', padding: '0.25rem 0.65rem', borderRadius: '1rem', background: '#e0f2fe', color: '#0369a1', fontSize: '0.75rem', fontWeight: 700 }}>
-                                  Advance ₹ {Math.abs(sc.netBalance).toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                                  Advance: ₹ {Math.abs(sc.netBalance).toLocaleString('en-IN', { maximumFractionDigits: 2 })}
                                 </span>
                               )}
                             </td>
@@ -705,7 +882,7 @@ const PartnerSheet = () => {
                                 }}
                                 style={{ fontSize: '0.75rem', padding: '0.3rem 0.65rem', display: 'inline-flex', alignItems: 'center', gap: '0.3rem', color: '#2563eb', fontWeight: 600 }}
                               >
-                                <span>View & Settle</span>
+                                <span>View Statement</span>
                                 <ChevronRight size={13} />
                               </button>
                             </td>
@@ -719,30 +896,33 @@ const PartnerSheet = () => {
             </div>
           ) : (
             /* ========================================================================= */
-            /* LEVEL 2: DETAILED MONTH WORKSTATION (CLEAN & NON-HOCHPOCH)               */
+            /* LEVEL 2: CLEAN 2-SECTION MONTH SETTLEMENT STATEMENT                       */
             /* ========================================================================= */
             currentMonthData && (
               <div>
-                {/* Official Letterhead Header for Print / PDF */}
-                <div className="print-only" style={{ marginBottom: '1.25rem', borderBottom: '2px solid #0f172a', paddingBottom: '0.75rem' }}>
+                {/* Official Print / PDF Letterhead */}
+                <div className="print-only" style={{ marginBottom: '0.9rem', borderBottom: '2px solid #0f172a', paddingBottom: '0.45rem' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
                     <div>
-                      <h1 style={{ fontSize: '1.4rem', fontWeight: 900, color: '#0f172a', margin: 0 }}>DKPT TEXTILE & APPARELS</h1>
-                      <h2 style={{ fontSize: '1.05rem', fontWeight: 700, color: '#334155', margin: '0.2rem 0 0 0' }}>
+                      <h1 style={{ fontSize: '1.35rem', fontWeight: 900, color: '#0f172a', margin: 0, letterSpacing: '-0.01em' }}>
+                        DKPT EXPORTS PVT LTD
+                      </h1>
+                      <h2 style={{ fontSize: '0.95rem', fontWeight: 700, color: '#334155', margin: '0.15rem 0 0 0', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
                         Partner Monthly Settlement Statement
                       </h2>
-                      <p style={{ fontSize: '0.85rem', color: '#475569', margin: '0.25rem 0 0 0' }}>
-                        Partner Name: <strong>{selectedPartner}</strong> | Settlement Month: <strong>{currentMonthData.monthName} ({currentMonthData.month})</strong>
+                      <p style={{ fontSize: '0.825rem', color: '#475569', margin: '0.2rem 0 0 0' }}>
+                        Partner: <strong>{selectedPartner}</strong> &nbsp;|&nbsp; Settlement Period: <strong>{currentMonthData.monthName} ({currentMonthData.month})</strong>
                       </p>
                     </div>
-                    <div style={{ textAlign: 'right', fontSize: '0.8rem', color: '#64748b' }}>
-                      <p style={{ margin: 0 }}>Date: {new Date().toLocaleDateString('en-IN')}</p>
-                      <p style={{ margin: '0.2rem 0 0 0' }}>Time: {new Date().toLocaleTimeString('en-IN')}</p>
+                    <div style={{ textAlign: 'right', fontSize: '0.76rem', color: '#64748b' }}>
+                      <p style={{ margin: 0 }}><strong>Date:</strong> {new Date().toLocaleDateString('en-IN')}</p>
+                      <p style={{ margin: '0.12rem 0 0 0' }}><strong>Time:</strong> {new Date().toLocaleTimeString('en-IN')}</p>
+                      <p style={{ margin: '0.12rem 0 0 0', fontSize: '0.7rem', color: '#94a3b8' }}>Statement Status: Official Copy</p>
                     </div>
                   </div>
                 </div>
 
-                {/* Back button & Month Title Bar */}
+                {/* Back Button & Toolbar */}
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem', marginBottom: '1.25rem' }} className="no-print">
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
                     <button
@@ -751,7 +931,7 @@ const PartnerSheet = () => {
                       onClick={() => setActiveViewMonth(null)}
                       style={{ fontSize: '0.85rem', padding: '0.45rem 0.85rem', display: 'flex', alignItems: 'center', gap: '0.4rem', fontWeight: 600 }}
                     >
-                      <ArrowLeft size={16} /> All Months
+                      <ArrowLeft size={16} /> All Periods
                     </button>
                     <div>
                       <h2 style={{ fontSize: '1.35rem', fontWeight: 800, color: '#0f172a', margin: 0, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
@@ -759,7 +939,7 @@ const PartnerSheet = () => {
                         <span style={{ fontSize: '0.85rem', fontWeight: 600, color: '#64748b' }}>({selectedPartner})</span>
                       </h2>
                       <p style={{ fontSize: '0.8rem', color: '#64748b', margin: '0.15rem 0 0 0' }}>
-                        Zero-carryforward: Is mahine ka hisaab bilkul swatantra hai.
+                        Unified operating expenses, fixed entitlements, B/F–C/F adjustments & disbursements.
                       </p>
                     </div>
                   </div>
@@ -770,193 +950,266 @@ const PartnerSheet = () => {
                       className="btn btn-secondary"
                       onClick={() => exportMonthToExcel(currentMonthData)}
                       style={{ fontSize: '0.8rem', padding: '0.4rem 0.75rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}
-                      title="Export Excel for this Month"
+                      title="Export statement as Excel spreadsheet"
                     >
                       <Download size={14} style={{ color: '#16a34a' }} /> Export Excel
                     </button>
                     <button
                       type="button"
                       className="btn btn-secondary"
-                      onClick={() => window.print()}
+                      onClick={handlePrintOrPDF}
+                      style={{ fontSize: '0.8rem', padding: '0.4rem 0.75rem', display: 'flex', alignItems: 'center', gap: '0.35rem', color: '#dc2626', borderColor: '#fca5a5' }}
+                      title="Save statement as PDF"
+                    >
+                      <FileText size={14} style={{ color: '#dc2626' }} /> Save as PDF
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={handlePrintOrPDF}
                       style={{ fontSize: '0.8rem', padding: '0.4rem 0.75rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}
+                      title="Print statement"
                     >
                       <Printer size={14} /> Print
                     </button>
                   </div>
                 </div>
 
-                {/* 3 Top Summary Cards for this Month */}
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '1rem', marginBottom: '1.5rem' }}>
-                  <div style={{ padding: '1rem', background: '#f0fdf4', borderRadius: '0.75rem', border: '1px solid #bbf7d0' }}>
-                    <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#15803d', textTransform: 'uppercase' }}>Box 1: Fixed Entitlements</span>
-                    <div style={{ fontSize: '1.4rem', fontWeight: 800, color: '#15803d', marginTop: '0.35rem' }}>
-                      ₹ {currentMonthData.fixedTotal.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
-                    </div>
-                    <div style={{ fontSize: '0.75rem', color: '#166534', marginTop: '0.15rem' }}>Salary, Car EMI etc.</div>
-                  </div>
-
-                  <div style={{ padding: '1rem', background: '#f8fafc', borderRadius: '0.75rem', border: '1px solid #cbd5e1' }}>
-                    <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#475569', textTransform: 'uppercase' }}>Box 2: Vouchers Reimbursement</span>
-                    <div style={{ fontSize: '1.4rem', fontWeight: 800, color: '#1e293b', marginTop: '0.35rem' }}>
-                      ₹ {currentMonthData.voucherTotal.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
-                    </div>
-                    <div style={{ fontSize: '0.75rem', color: '#64748b', marginTop: '0.15rem' }}>{currentMonthData.voucherCount} out-of-pocket bills</div>
-                  </div>
-
-                  <div style={{ padding: '1rem', background: currentMonthData.netBalance > 0 ? '#fff1f2' : '#f0fdf4', borderRadius: '0.75rem', border: `1px solid ${currentMonthData.netBalance > 0 ? '#fecdd3' : '#bbf7d0'}` }}>
-                    <span style={{ fontSize: '0.75rem', fontWeight: 700, color: currentMonthData.netBalance > 0 ? '#e11d48' : '#15803d', textTransform: 'uppercase' }}>
-                      {currentMonthData.netBalance > 0 ? 'Net Pending Dena Hai' : 'Full Month Settled'}
-                    </span>
-                    <div style={{ fontSize: '1.4rem', fontWeight: 800, color: currentMonthData.netBalance > 0 ? '#e11d48' : '#15803d', marginTop: '0.35rem' }}>
-                      ₹ {Math.abs(currentMonthData.netBalance).toLocaleString('en-IN', { maximumFractionDigits: 2 })}
-                    </div>
-                    <div style={{ fontSize: '0.75rem', color: currentMonthData.netBalance > 0 ? '#be123c' : '#15803d', marginTop: '0.15rem' }}>
-                      Paid: ₹{currentMonthData.totalPaid.toLocaleString('en-IN')} of ₹{currentMonthData.totalPayable.toLocaleString('en-IN')}
-                    </div>
-                  </div>
-                </div>
-
                 {/* ============================================================= */}
-                {/* BOX 1: FIXED MONTHLY ENTITLEMENTS (SALARY & CAR EMI)         */}
+                {/* SECTION 1: OPERATING EXPENSES & MONTHLY ENTITLEMENTS          */}
+                {/* (Includes Top B/F, All Expenses + Salary/EMI, Bottom C/F)     */}
                 {/* ============================================================= */}
-                <div className="glass-card" style={{ marginBottom: '1.5rem', padding: '1.25rem', background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '0.75rem' }}>
+                <div className="glass-card" style={{ marginBottom: '1.25rem', padding: '1.15rem', background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '0.75rem' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem', flexWrap: 'wrap', gap: '0.5rem' }}>
                     <div>
                       <h3 style={{ fontSize: '1rem', fontWeight: 800, color: '#1e40af', margin: 0, display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                        <Calendar size={18} />
-                        1. Fixed Monthly Entitlements (Salary & Car EMI)
+                        <Receipt size={18} />
+                        1. Operating Expenses & Monthly Entitlements
                       </h3>
-                      <p style={{ fontSize: '0.78rem', color: '#64748b', margin: '0.15rem 0 0 0' }}>
-                        Har mahine ke fixed kharche jo partner ko company se lene hote hain
+                      <p className="no-print" style={{ fontSize: '0.78rem', color: '#64748b', margin: '0.15rem 0 0 0' }}>
+                        All operational bills, monthly salary, vehicle EMI & adjustments with optional B/F & C/F
                       </p>
                     </div>
 
-                    <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }} className="no-print">
-                      {monthFixedRows.length === 0 || monthFixedRows.every(r => !r.payment) ? (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                      <span style={{ fontSize: '0.82rem', fontWeight: 800, color: '#1e293b', background: '#f1f5f9', padding: '0.25rem 0.6rem', borderRadius: '0.4rem' }}>
+                        Net Expenses: ₹ {currentMonthData.totalPayable.toLocaleString('en-IN', { maximumFractionDigits: 2 })} ({currentMonthData.expenseCount} entries)
+                      </span>
+
+                      <div className="no-print" style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                        {currentMonthData.fixedAdjustmentCount === 0 && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            onClick={handleAutoFillFromPrevious}
+                            disabled={savingExpense}
+                            style={{ fontSize: '0.75rem', padding: '0.32rem 0.6rem', display: 'flex', alignItems: 'center', gap: '0.3rem', color: '#0369a1' }}
+                            title="Copy Salary / Car EMI items from previous period"
+                          >
+                            <Sparkles size={13} /> Auto-fill Salary / EMI
+                          </button>
+                        )}
+
                         <button
                           type="button"
-                          className="btn btn-secondary"
-                          onClick={handleAutoFillFromPrevious}
-                          style={{ fontSize: '0.75rem', padding: '0.35rem 0.65rem', display: 'flex', alignItems: 'center', gap: '0.3rem', color: '#0369a1' }}
-                          title="Copy Salary and EMI from last saved month"
+                          className="btn btn-primary"
+                          onClick={() => {
+                            setNewExpenseDesc('');
+                            setNewExpenseAmount('');
+                            setShowAddExpenseModal(true);
+                          }}
+                          style={{ fontSize: '0.75rem', padding: '0.32rem 0.65rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}
                         >
-                          <Sparkles size={13} /> Auto-fill from Previous Month
+                          <Plus size={13} /> Add Expense / Fixed Item
                         </button>
-                      ) : null}
 
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        onClick={handleAddFixedRow}
-                        style={{ fontSize: '0.75rem', padding: '0.35rem 0.65rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}
-                      >
-                        <Plus size={13} /> Add Fixed Row
-                      </button>
-
-                      {isFixedDirty && (
-                        <button
-                          type="button"
-                          className="btn btn-secondary"
-                          onClick={handleDiscardFixedEdits}
-                          style={{ fontSize: '0.75rem', padding: '0.35rem 0.65rem', color: '#dc2626', borderColor: '#fca5a5' }}
-                        >
-                          Discard
-                        </button>
-                      )}
-
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={handleSaveFixedRows}
-                        disabled={!isFixedDirty || savingFixed}
-                        style={{
-                          fontSize: '0.75rem',
-                          padding: '0.35rem 0.75rem',
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '0.35rem',
-                          fontWeight: 700,
-                          backgroundColor: isFixedDirty ? '#16a34a' : '#94a3b8',
-                          color: '#ffffff',
-                          border: 'none',
-                          cursor: isFixedDirty && !savingFixed ? 'pointer' : 'not-allowed'
-                        }}
-                      >
-                        <Save size={13} />
-                        {savingFixed ? 'Saving...' : (isFixedDirty ? 'Save Fixed Details' : 'Saved')}
-                      </button>
+                        <div style={{ position: 'relative' }}>
+                          <Search size={14} style={{ position: 'absolute', left: '0.55rem', top: '50%', transform: 'translateY(-50%)', color: '#94a3b8' }} />
+                          <input
+                            type="text"
+                            placeholder="Filter entries..."
+                            value={voucherSearch}
+                            onChange={(e) => setVoucherSearch(e.target.value)}
+                            style={{ padding: '0.28rem 0.55rem 0.28rem 1.7rem', fontSize: '0.78rem', border: '1px solid #cbd5e1', borderRadius: '0.35rem', outline: 'none', width: '145px' }}
+                          />
+                        </div>
+                      </div>
                     </div>
                   </div>
 
-                  {isFixedDirty && (
-                    <div style={{ padding: '0.4rem 0.75rem', background: '#fef3c7', border: '1px solid #fde047', borderRadius: '0.35rem', marginBottom: '0.75rem', fontSize: '0.8rem', color: '#92400e', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                      <AlertCircle size={14} />
-                      <span><strong>Unsaved Changes:</strong> Is mahine ki salary/EMI me badlaav kiya gaya hai. Save karne ke liye <strong>"Save Fixed Details"</strong> dabayein.</span>
-                    </div>
-                  )}
-
-                  {fixedSuccessMsg && (
-                    <div style={{ padding: '0.4rem 0.75rem', background: '#dcfce7', border: '1px solid #86efac', borderRadius: '0.35rem', marginBottom: '0.75rem', fontSize: '0.8rem', color: '#166534', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                  {cfSuccessMsg && (
+                    <div className="no-print" style={{ padding: '0.4rem 0.75rem', background: '#dcfce7', border: '1px solid #86efac', borderRadius: '0.35rem', marginBottom: '0.65rem', fontSize: '0.8rem', color: '#166534', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
                       <CheckCircle2 size={14} />
-                      <span>{fixedSuccessMsg}</span>
+                      <span>{cfSuccessMsg}</span>
                     </div>
                   )}
 
-                  <div className="table-container" style={{ border: '1px solid #e2e8f0', borderRadius: '0.35rem' }}>
+                  <div className="table-container voucher-table-scroll" style={{ border: '1px solid #e2e8f0', borderRadius: '0.35rem' }}>
                     <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-                      <thead>
-                        <tr style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0' }}>
-                          <th style={{ padding: '0.5rem 0.75rem', fontSize: '0.8rem', width: '50%' }}>Description / Item</th>
-                          <th style={{ padding: '0.5rem 0.75rem', fontSize: '0.8rem', textAlign: 'right', width: '35%', color: '#b91c1c' }}>Amount Payable (₹ Company Dena)</th>
-                          <th style={{ padding: '0.5rem 0.75rem', fontSize: '0.8rem', textAlign: 'center', width: '15%' }} className="no-print">Action</th>
+                      <thead style={{ background: '#f8fafc' }}>
+                        <tr style={{ borderBottom: '1px solid #e2e8f0' }}>
+                          <th style={{ padding: '0.45rem 0.75rem', fontSize: '0.8rem', width: '16%' }}>Date / Type</th>
+                          <th style={{ padding: '0.45rem 0.75rem', fontSize: '0.8rem', width: '56%' }}>Description / Expense Head</th>
+                          <th style={{ padding: '0.45rem 0.75rem', fontSize: '0.8rem', textAlign: 'right', width: '20%' }}>Amount (₹)</th>
+                          <th style={{ padding: '0.45rem 0.75rem', fontSize: '0.8rem', textAlign: 'center', width: '8%' }} className="no-print">Action</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {monthFixedRows.map((row, idx) => (
-                          <tr key={row.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
-                            <td style={{ padding: '0.45rem 0.75rem' }}>
-                              <input
-                                type="text"
-                                className="input-field"
-                                placeholder="e.g. Monthly Salary, Car EMI, Rent..."
-                                value={row.description}
-                                onChange={(e) => handleUpdateFixedRow(row.id, 'description', e.target.value)}
-                                style={{ width: '100%', marginBottom: 0, fontSize: '0.85rem', fontWeight: 600 }}
-                              />
-                            </td>
-                            <td style={{ padding: '0.45rem 0.75rem', textAlign: 'right' }}>
-                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '0.25rem' }}>
-                                <span style={{ color: '#b91c1c', fontWeight: 600, fontSize: '0.85rem' }}>₹</span>
-                                <input
-                                  type="number"
-                                  className="input-field"
-                                  placeholder="0.00"
-                                  value={row.payment}
-                                  onChange={(e) => handleUpdateFixedRow(row.id, 'payment', e.target.value)}
-                                  style={{ width: '130px', textAlign: 'right', marginBottom: 0, fontWeight: 700, color: '#b91c1c', fontSize: '0.85rem' }}
-                                />
-                              </div>
-                            </td>
-                            <td style={{ padding: '0.45rem 0.75rem', textAlign: 'center' }} className="no-print">
-                              <button
-                                type="button"
-                                onClick={() => handleRemoveFixedRow(row.id)}
-                                style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: '#ef4444', padding: '0.2rem' }}
-                                title="Delete row"
-                              >
-                                <Trash2 size={14} />
-                              </button>
+                        {/* ALWAYS TOP ROW: B/F (Brought Forward from Previous Period) */}
+                        <tr style={{ background: '#eff6ff', borderBottom: '1px solid #bfdbfe' }}>
+                          <td style={{ padding: '0.45rem 0.75rem', fontSize: '0.78rem', fontWeight: 700, color: '#1e40af' }}>
+                            B/F (Opening)
+                          </td>
+                          <td style={{ padding: '0.45rem 0.75rem', fontSize: '0.82rem', fontWeight: 700, color: '#1e3a8a' }}>
+                            {currentMonthData.bfType === 'none' && (
+                              <span>Brought Forward from {currentMonthData.prevMonthName} (Nil)</span>
+                            )}
+                            {currentMonthData.bfType === 'short' && (
+                              <span>Add: Balance Due Brought Forward from {currentMonthData.prevMonthName}</span>
+                            )}
+                            {currentMonthData.bfType === 'excess' && (
+                              <span>Less: Excess Remittance Brought Forward from {currentMonthData.prevMonthName}</span>
+                            )}
+                          </td>
+                          <td style={{ padding: '0.45rem 0.75rem', textAlign: 'right', fontWeight: 800, fontSize: '0.85rem', color: currentMonthData.bfSignedAmount === 0 ? '#64748b' : (currentMonthData.bfSignedAmount > 0 ? '#b91c1c' : '#0369a1') }}>
+                            {currentMonthData.bfSignedAmount === 0
+                              ? '₹ 0'
+                              : `${currentMonthData.bfSignedAmount > 0 ? '+' : '-'} ₹ ${Math.abs(currentMonthData.bfSignedAmount).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`}
+                          </td>
+                          <td className="no-print" style={{ textAlign: 'center', fontSize: '0.7rem', color: '#64748b' }}>
+                            Auto
+                          </td>
+                        </tr>
+
+                        {/* MIDDLE ROWS: All Expenses & Fixed Entitlements */}
+                        {filteredExpenseItems.length === 0 ? (
+                          <tr>
+                            <td colSpan="4" style={{ textAlign: 'center', padding: '1.25rem', color: '#94a3b8', fontSize: '0.85rem' }}>
+                              No expense vouchers or monthly entitlements recorded for this period.
                             </td>
                           </tr>
-                        ))}
-                      </tbody>
-                      <tfoot>
-                        <tr style={{ background: '#f8fafc', fontWeight: 800 }}>
-                          <td style={{ padding: '0.6rem 0.75rem', fontSize: '0.85rem', color: '#1e3a8a' }}>
-                            Subtotal Fixed Entitlements
+                        ) : (
+                          filteredExpenseItems.map((item, i) => (
+                            <tr key={item.id || i} style={{ borderBottom: '1px solid #f1f5f9', background: item.source === 'adjustment' ? '#fefce8' : '#ffffff' }}>
+                              <td style={{ padding: '0.42rem 0.75rem', fontSize: '0.8rem', color: item.source === 'adjustment' ? '#854d0e' : '#475569', fontWeight: 600 }}>
+                                {item.dateLabel}
+                              </td>
+                              <td style={{ padding: '0.42rem 0.75rem', fontSize: '0.84rem', color: '#1e293b', fontWeight: item.source === 'adjustment' ? 600 : 400 }}>
+                                {item.description}
+                              </td>
+                              <td style={{ padding: '0.42rem 0.75rem', textAlign: 'right', fontWeight: 700, color: '#b91c1c', fontSize: '0.84rem' }}>
+                                ₹ {item.amount.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                              </td>
+                              <td style={{ padding: '0.42rem 0.75rem', textAlign: 'center' }} className="no-print">
+                                {item.canDelete ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteMonthlyExpense(item)}
+                                    disabled={deletingId === item.id}
+                                    style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: '#ef4444', padding: '0.15rem' }}
+                                    title="Delete this monthly expense / entitlement"
+                                  >
+                                    <Trash2 size={14} />
+                                  </button>
+                                ) : (
+                                  <span style={{ fontSize: '0.7rem', color: '#cbd5e1' }}>—</span>
+                                )}
+                              </td>
+                            </tr>
+                          ))
+                        )}
+
+                        {/* ALWAYS BOTTOM ROW: C/F (Carried Forward to Next Month — Excess / Short) */}
+                        <tr style={{ background: '#f5f3ff', borderTop: '1px solid #ddd6fe', borderBottom: '1px solid #ddd6fe' }}>
+                          <td style={{ padding: '0.45rem 0.75rem', fontSize: '0.78rem', fontWeight: 700, color: '#5b21b6' }}>
+                            C/F (Closing)
                           </td>
-                          <td style={{ padding: '0.6rem 0.75rem', textAlign: 'right', color: '#b91c1c', fontSize: '0.95rem' }}>
-                            ₹ {monthFixedRows.reduce((s, r) => s + (Number(r.payment) || 0), 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                          <td style={{ padding: '0.45rem 0.75rem', fontSize: '0.82rem', fontWeight: 700, color: '#4c1d95' }}>
+                            {/* Screen Controls */}
+                            <div className="no-print" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                              <span>Carried Forward to {currentMonthData.nextMonthName}:</span>
+                              <select
+                                value={cfTypeDraft}
+                                onChange={(e) => {
+                                  setCfTypeDraft(e.target.value);
+                                  if (e.target.value === 'none') setCfAmountDraft('');
+                                }}
+                                style={{ fontSize: '0.76rem', padding: '0.22rem 0.45rem', borderRadius: '0.3rem', border: '1px solid #c4b5fd', background: '#ffffff', fontWeight: 600, color: '#4c1d95' }}
+                              >
+                                <option value="none">None (₹ 0 — Do Not Carry Forward)</option>
+                                <option value="short">Short / Balance Due to Partner (→ Adds to Next Month B/F)</option>
+                                <option value="excess">Excess Remitted by Company (→ Deducts from Next Month B/F)</option>
+                              </select>
+                            </div>
+                            {/* Print Text */}
+                            <span className="print-only-inline">
+                              {currentMonthData.cfType === 'none' && `Carried Forward to ${currentMonthData.nextMonthName} (Nil)`}
+                              {currentMonthData.cfType === 'short' && `Less: Balance Due Carried Forward to ${currentMonthData.nextMonthName} (Short)`}
+                              {currentMonthData.cfType === 'excess' && `Add: Excess Remittance Carried Forward to ${currentMonthData.nextMonthName} (Excess)`}
+                            </span>
+                          </td>
+                          <td style={{ padding: '0.45rem 0.75rem', textAlign: 'right', fontWeight: 800, fontSize: '0.85rem', color: '#5b21b6' }}>
+                            <div className="no-print" style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '0.25rem' }}>
+                              <span style={{ fontSize: '0.8rem' }}>₹</span>
+                              <input
+                                type="number"
+                                step="any"
+                                min="0"
+                                placeholder="0"
+                                disabled={cfTypeDraft === 'none'}
+                                value={cfAmountDraft}
+                                onChange={(e) => setCfAmountDraft(e.target.value)}
+                                style={{
+                                  width: '105px',
+                                  textAlign: 'right',
+                                  padding: '0.2rem 0.4rem',
+                                  fontSize: '0.82rem',
+                                  fontWeight: 700,
+                                  borderRadius: '0.3rem',
+                                  border: '1px solid #c4b5fd',
+                                  background: cfTypeDraft === 'none' ? '#ede9fe' : '#ffffff',
+                                  color: '#4c1d95'
+                                }}
+                              />
+                            </div>
+                            <span className="print-only-inline">
+                              {currentMonthData.cfSignedAmount === 0
+                                ? '₹ 0'
+                                : `${currentMonthData.cfSignedAmount > 0 ? '+' : '-'} ₹ ${Math.abs(currentMonthData.cfSignedAmount).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`}
+                            </span>
+                          </td>
+                          <td className="no-print" style={{ padding: '0.45rem 0.5rem', textAlign: 'center' }}>
+                            <button
+                              type="button"
+                              onClick={handleSaveCarryForward}
+                              disabled={savingCf}
+                              style={{
+                                fontSize: '0.72rem',
+                                padding: '0.24rem 0.5rem',
+                                background: '#6d28d9',
+                                color: '#ffffff',
+                                border: 'none',
+                                borderRadius: '0.3rem',
+                                fontWeight: 700,
+                                cursor: 'pointer',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '0.2rem'
+                              }}
+                              title="Save Carry Forward to Next Month"
+                            >
+                              <Save size={11} /> {savingCf ? '...' : 'Save'}
+                            </button>
+                          </td>
+                        </tr>
+                      </tbody>
+                      <tfoot style={{ background: '#f8fafc', fontWeight: 800 }}>
+                        <tr style={{ borderTop: '2px solid #cbd5e1' }}>
+                          <td colSpan="2" style={{ padding: '0.55rem 0.75rem', fontSize: '0.85rem', color: '#1e3a8a' }}>
+                            Net Operating Expenses & Entitlements (After B/F & C/F)
+                          </td>
+                          <td style={{ padding: '0.55rem 0.75rem', textAlign: 'right', color: '#b91c1c', fontSize: '0.95rem' }}>
+                            ₹ {currentMonthData.totalPayable.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
                           </td>
                           <td className="no-print"></td>
                         </tr>
@@ -966,101 +1219,23 @@ const PartnerSheet = () => {
                 </div>
 
                 {/* ============================================================= */}
-                {/* BOX 2: OUT-OF-POCKET EXPENSES (BILLS / VOUCHERS)             */}
+                {/* SECTION 2: COMPANY DISBURSEMENTS & SETTLEMENTS REMITTED       */}
                 {/* ============================================================= */}
-                <div className="glass-card" style={{ marginBottom: '1.5rem', padding: '1.25rem', background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '0.75rem' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem', flexWrap: 'wrap', gap: '0.5rem' }}>
-                    <div>
-                      <h3 style={{ fontSize: '1rem', fontWeight: 800, color: '#1e40af', margin: 0, display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                        <Receipt size={18} />
-                        2. Out-of-Pocket Expenses (Vouchers / Reimbursement)
-                      </h3>
-                      <p style={{ fontSize: '0.78rem', color: '#64748b', margin: '0.15rem 0 0 0' }}>
-                        Partner ne company ke kaam ke liye apni jeb se jo kharche kiye jo wapas lene hain
-                      </p>
-                    </div>
-
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-                      <span style={{ fontSize: '0.85rem', fontWeight: 800, color: '#1e293b', background: '#f1f5f9', padding: '0.25rem 0.6rem', borderRadius: '0.4rem' }}>
-                        Total: ₹ {currentMonthData.voucherTotal.toLocaleString('en-IN', { maximumFractionDigits: 2 })} ({currentMonthData.voucherCount} bills)
-                      </span>
-                      <div style={{ position: 'relative' }} className="no-print">
-                        <Search size={14} style={{ position: 'absolute', left: '0.6rem', top: '50%', transform: 'translateY(-50%)', color: '#94a3b8' }} />
-                        <input
-                          type="text"
-                          placeholder="Search vouchers..."
-                          value={voucherSearch}
-                          onChange={(e) => setVoucherSearch(e.target.value)}
-                          style={{ padding: '0.3rem 0.6rem 0.3rem 1.8rem', fontSize: '0.8rem', border: '1px solid #cbd5e1', borderRadius: '0.35rem', outline: 'none', width: '160px' }}
-                        />
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="table-container voucher-table-scroll" style={{ border: '1px solid #e2e8f0', borderRadius: '0.35rem' }}>
-                    <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-                      <thead style={{ background: '#f8fafc' }}>
-                        <tr style={{ borderBottom: '1px solid #e2e8f0' }}>
-                          <th style={{ padding: '0.5rem 0.75rem', fontSize: '0.8rem', width: '15%' }}>Date</th>
-                          <th style={{ padding: '0.5rem 0.75rem', fontSize: '0.8rem', width: '65%' }}>Description / Expense Head</th>
-                          <th style={{ padding: '0.5rem 0.75rem', fontSize: '0.8rem', textAlign: 'right', width: '20%' }}>Amount (₹)</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {filteredMonthVouchers.length === 0 ? (
-                          <tr>
-                            <td colSpan="3" style={{ textAlign: 'center', padding: '1.5rem', color: '#94a3b8', fontSize: '0.85rem' }}>
-                              No expense vouchers found for this month.
-                            </td>
-                          </tr>
-                        ) : (
-                          filteredMonthVouchers.map((v, i) => (
-                            <tr key={v.id || i} style={{ borderBottom: '1px solid #f1f5f9' }}>
-                              <td style={{ padding: '0.45rem 0.75rem', fontSize: '0.8rem', color: '#475569', fontWeight: 600 }}>
-                                {formatDate(v.date)}
-                              </td>
-                              <td style={{ padding: '0.45rem 0.75rem', fontSize: '0.85rem', color: '#1e293b' }}>
-                                {v.description || '-'}
-                              </td>
-                              <td style={{ padding: '0.45rem 0.75rem', textAlign: 'right', fontWeight: 700, color: '#b91c1c', fontSize: '0.85rem' }}>
-                                ₹ {Number(v.expense).toLocaleString('en-IN', { maximumFractionDigits: 2 })}
-                              </td>
-                            </tr>
-                          ))
-                        )}
-                      </tbody>
-                      <tfoot style={{ background: '#f8fafc', fontWeight: 800 }}>
-                        <tr style={{ borderTop: '2px solid #cbd5e1' }}>
-                          <td colSpan="2" style={{ padding: '0.6rem 0.75rem', fontSize: '0.85rem', color: '#1e3a8a' }}>
-                            Subtotal Out-of-Pocket Vouchers ({filteredMonthVouchers.length} shown)
-                          </td>
-                          <td style={{ padding: '0.6rem 0.75rem', textAlign: 'right', color: '#b91c1c', fontSize: '0.95rem' }}>
-                            ₹ {filteredMonthVouchers.reduce((s, r) => s + (Number(r.expense) || 0), 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}
-                          </td>
-                        </tr>
-                      </tfoot>
-                    </table>
-                  </div>
-                </div>
-
-                {/* ============================================================= */}
-                {/* BOX 3: PAYMENTS MADE BY COMPANY (SETTLEMENTS / REIMBURSEMENTS) */}
-                {/* ============================================================= */}
-                <div className="glass-card" style={{ marginBottom: '1.5rem', padding: '1.25rem', background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '0.75rem' }}>
+                <div className="glass-card" style={{ marginBottom: '1.25rem', padding: '1.15rem', background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '0.75rem' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem', flexWrap: 'wrap', gap: '0.5rem' }}>
                     <div>
                       <h3 style={{ fontSize: '1rem', fontWeight: 800, color: '#166534', margin: 0, display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
                         <CreditCard size={18} />
-                        3. Payments Made by Company (Company Ne Kab-Kab Diya)
+                        2. Company Disbursements & Settlements Remitted
                       </h3>
-                      <p style={{ fontSize: '0.78rem', color: '#64748b', margin: '0.15rem 0 0 0' }}>
-                        Is mahine ke hisaab ke against company ne jo paise chukaye (paid back)
+                      <p className="no-print" style={{ fontSize: '0.78rem', color: '#64748b', margin: '0.15rem 0 0 0' }}>
+                        Disbursements, bank transfers & reimbursements released by company for this period
                       </p>
                     </div>
 
                     <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }} className="no-print">
                       <span style={{ fontSize: '0.85rem', fontWeight: 800, color: '#166534', background: '#dcfce7', padding: '0.25rem 0.6rem', borderRadius: '0.4rem' }}>
-                        Total Paid: ₹ {currentMonthData.totalPaid.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                        Total Disbursed: ₹ {currentMonthData.totalPaid.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
                       </span>
                       <button
                         type="button"
@@ -1071,7 +1246,7 @@ const PartnerSheet = () => {
                         }}
                         style={{ fontSize: '0.75rem', padding: '0.35rem 0.65rem', display: 'flex', alignItems: 'center', gap: '0.3rem', background: '#16a34a', borderColor: '#16a34a' }}
                       >
-                        <Plus size={13} /> Record Payment
+                        <Plus size={13} /> Record Disbursement
                       </button>
                     </div>
                   </div>
@@ -1080,46 +1255,58 @@ const PartnerSheet = () => {
                     <table style={{ width: '100%', borderCollapse: 'collapse' }}>
                       <thead>
                         <tr style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0' }}>
-                          <th style={{ padding: '0.5rem 0.75rem', fontSize: '0.8rem', width: '20%' }}>Payment Date (Kab Diya)</th>
-                          <th style={{ padding: '0.5rem 0.75rem', fontSize: '0.8rem', width: '45%' }}>Mode / Bank Details / Remarks</th>
-                          <th style={{ padding: '0.5rem 0.75rem', fontSize: '0.8rem', width: '20%' }} className="no-print">Target Month</th>
-                          <th style={{ padding: '0.5rem 0.75rem', fontSize: '0.8rem', textAlign: 'right', width: '15%', color: '#16a34a' }}>Amount Paid (₹)</th>
+                          <th style={{ padding: '0.45rem 0.75rem', fontSize: '0.8rem', width: '18%' }}>Disbursement Date</th>
+                          <th style={{ padding: '0.45rem 0.75rem', fontSize: '0.8rem', width: '44%' }}>Mode / Bank Reference / Remarks</th>
+                          <th style={{ padding: '0.45rem 0.75rem', fontSize: '0.8rem', width: '18%' }} className="no-print">Target Period</th>
+                          <th style={{ padding: '0.45rem 0.75rem', fontSize: '0.8rem', textAlign: 'right', width: '14%', color: '#16a34a' }}>Amount Disbursed (₹)</th>
+                          <th style={{ padding: '0.45rem 0.75rem', fontSize: '0.8rem', textAlign: 'center', width: '6%' }} className="no-print">Delete</th>
                         </tr>
                       </thead>
                       <tbody>
                         {currentMonthData.payments.length === 0 ? (
                           <tr>
-                            <td colSpan="4" style={{ textAlign: 'center', padding: '1.25rem', color: '#94a3b8', fontSize: '0.85rem' }}>
-                              No payments recorded for this month yet. Click <strong>"+ Record Payment"</strong> above when company pays.
+                            <td colSpan="5" style={{ textAlign: 'center', padding: '1.1rem', color: '#94a3b8', fontSize: '0.85rem' }}>
+                              No disbursements recorded for this period yet.
                             </td>
                           </tr>
                         ) : (
                           currentMonthData.payments.map((p, i) => (
                             <tr key={p.id || i} style={{ borderBottom: '1px solid #f1f5f9' }}>
-                              <td style={{ padding: '0.5rem 0.75rem', fontSize: '0.85rem', fontWeight: 600, color: '#334155' }}>
+                              <td style={{ padding: '0.45rem 0.75rem', fontSize: '0.84rem', fontWeight: 600, color: '#334155' }}>
                                 {formatDate(p.date)}
                               </td>
-                              <td style={{ padding: '0.5rem 0.75rem', fontSize: '0.85rem', color: '#1e293b' }}>
+                              <td style={{ padding: '0.45rem 0.75rem', fontSize: '0.84rem', color: '#1e293b' }}>
                                 {p.description}
                               </td>
-                              <td style={{ padding: '0.5rem 0.75rem', fontSize: '0.8rem' }} className="no-print">
+                              <td style={{ padding: '0.45rem 0.75rem', fontSize: '0.8rem' }} className="no-print">
                                 {p.source === 'ledger' ? (
                                   <select
                                     value={paymentTargetMap[p.id] || activeViewMonth}
                                     onChange={(e) => savePaymentTargetMapping(p.id, e.target.value)}
                                     style={{ fontSize: '0.75rem', padding: '0.2rem 0.4rem', borderRadius: '0.3rem', border: '1px solid #cbd5e1', color: '#1e40af', fontWeight: 600 }}
-                                    title="Assign this payment to another settlement month"
+                                    title="Assign this disbursement to another settlement period"
                                   >
                                     {availableMonths.map(m => (
                                       <option key={m} value={m}>{formatMonthName(m)}</option>
                                     ))}
                                   </select>
                                 ) : (
-                                  <span className="badge badge-neutral" style={{ fontSize: '0.7rem' }}>Direct Month Record</span>
+                                  <span className="badge badge-neutral" style={{ fontSize: '0.7rem' }}>Direct Period Allocation</span>
                                 )}
                               </td>
-                              <td style={{ padding: '0.5rem 0.75rem', textAlign: 'right', fontWeight: 700, color: '#16a34a', fontSize: '0.9rem' }}>
+                              <td style={{ padding: '0.45rem 0.75rem', textAlign: 'right', fontWeight: 700, color: '#16a34a', fontSize: '0.88rem' }}>
                                 ₹ {p.amount.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                              </td>
+                              <td style={{ padding: '0.45rem 0.75rem', textAlign: 'center' }} className="no-print">
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteDisbursement(p)}
+                                  disabled={deletingId === p.id}
+                                  style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: '#ef4444', padding: '0.2rem' }}
+                                  title="Delete this disbursement entry"
+                                >
+                                  <Trash2 size={15} />
+                                </button>
                               </td>
                             </tr>
                           ))
@@ -1127,12 +1314,14 @@ const PartnerSheet = () => {
                       </tbody>
                       <tfoot>
                         <tr style={{ background: '#f8fafc', fontWeight: 800 }}>
-                          <td colSpan="3" style={{ padding: '0.6rem 0.75rem', fontSize: '0.85rem', color: '#166534' }}>
-                            Subtotal Payments Paid for {currentMonthData.monthName}
+                          <td colSpan="2" style={{ padding: '0.55rem 0.75rem', fontSize: '0.85rem', color: '#166534' }}>
+                            Subtotal Disbursements Remitted for {currentMonthData.monthName}
                           </td>
-                          <td style={{ padding: '0.6rem 0.75rem', textAlign: 'right', color: '#16a34a', fontSize: '1rem' }}>
+                          <td className="no-print"></td>
+                          <td style={{ padding: '0.55rem 0.75rem', textAlign: 'right', color: '#16a34a', fontSize: '0.95rem' }}>
                             ₹ {currentMonthData.totalPaid.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
                           </td>
+                          <td className="no-print"></td>
                         </tr>
                       </tfoot>
                     </table>
@@ -1140,10 +1329,10 @@ const PartnerSheet = () => {
                 </div>
 
                 {/* ============================================================= */}
-                {/* FINAL SETTLEMENT STATUS BANNER FOR THIS MONTH               */}
+                {/* FINAL SETTLEMENT STATUS BANNER                                */}
                 {/* ============================================================= */}
                 <div className="settlement-banner" style={{
-                  padding: '1.25rem 1.5rem',
+                  padding: '0.95rem 1.25rem',
                   borderRadius: '0.75rem',
                   background: currentMonthData.netBalance > 0 ? '#fff1f2' : (currentMonthData.netBalance === 0 ? '#f0fdf4' : '#f0f9ff'),
                   border: `2px solid ${currentMonthData.netBalance > 0 ? '#f43f5e' : (currentMonthData.netBalance === 0 ? '#22c55e' : '#38bdf8')}`,
@@ -1157,18 +1346,18 @@ const PartnerSheet = () => {
                 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
                     {currentMonthData.netBalance === 0 ? (
-                      <CheckCircle2 size={36} style={{ color: '#16a34a', flexShrink: 0 }} />
+                      <CheckCircle2 size={30} style={{ color: '#16a34a', flexShrink: 0 }} />
                     ) : (
-                      <AlertCircle size={36} style={{ color: currentMonthData.netBalance > 0 ? '#e11d48' : '#0284c7', flexShrink: 0 }} />
+                      <AlertCircle size={30} style={{ color: currentMonthData.netBalance > 0 ? '#e11d48' : '#0284c7', flexShrink: 0 }} />
                     )}
                     <div>
-                      <h4 style={{ fontSize: '1.15rem', fontWeight: 800, color: '#0f172a', margin: 0 }}>
-                        {currentMonthData.netBalance === 0 && '🟢 Month Fully Settled (Hisaab Nill)'}
-                        {currentMonthData.netBalance > 0 && `🔴 Net Pending: ₹ ${currentMonthData.netBalance.toLocaleString('en-IN', { maximumFractionDigits: 2 })} Company Ko Dena Hai`}
-                        {currentMonthData.netBalance < 0 && `🔵 Net Advance: ₹ ${Math.abs(currentMonthData.netBalance).toLocaleString('en-IN', { maximumFractionDigits: 2 })} Excess Paid`}
+                      <h4 style={{ fontSize: '1.05rem', fontWeight: 800, color: '#0f172a', margin: 0 }}>
+                        {currentMonthData.netBalance === 0 && 'Settlement Complete: Nil Outstanding Balance (Fully Settled)'}
+                        {currentMonthData.netBalance > 0 && `Net Balance Payable: ₹ ${currentMonthData.netBalance.toLocaleString('en-IN', { maximumFractionDigits: 2 })} (Due to Partner)`}
+                        {currentMonthData.netBalance < 0 && `Net Advance Balance: ₹ ${Math.abs(currentMonthData.netBalance).toLocaleString('en-IN', { maximumFractionDigits: 2 })} (Excess Remitted)`}
                       </h4>
-                      <p style={{ fontSize: '0.85rem', color: '#475569', margin: '0.2rem 0 0 0' }}>
-                        Formula: Total Banta Tha (₹ {currentMonthData.totalPayable.toLocaleString('en-IN')}) - Company Ne Diya (₹ {currentMonthData.totalPaid.toLocaleString('en-IN')})
+                      <p style={{ fontSize: '0.8rem', color: '#475569', margin: '0.18rem 0 0 0' }}>
+                        Settlement Summary: Net Expenses & Entitlements (₹ {currentMonthData.totalPayable.toLocaleString('en-IN')}) Less: Total Disbursed (₹ {currentMonthData.totalPaid.toLocaleString('en-IN')}) = Net Balance: ₹ {currentMonthData.netBalance > 0 ? currentMonthData.netBalance.toLocaleString('en-IN') : (currentMonthData.netBalance === 0 ? '0.00' : `(-) ${Math.abs(currentMonthData.netBalance).toLocaleString('en-IN')}`)}
                       </p>
                     </div>
                   </div>
@@ -1178,25 +1367,27 @@ const PartnerSheet = () => {
                       type="button"
                       className="btn btn-secondary"
                       onClick={() => setActiveViewMonth(null)}
-                      style={{ fontSize: '0.85rem', padding: '0.5rem 1rem', fontWeight: 700 }}
+                      style={{ fontSize: '0.85rem', padding: '0.45rem 0.9rem', fontWeight: 700 }}
                     >
-                      ← Back to All Months Scorecard
+                      ← Back to All Periods
                     </button>
                   </div>
                 </div>
 
                 {/* Printable Official Signatures Block */}
-                <div className="print-only" style={{ marginTop: '3rem', paddingTop: '1.5rem', display: 'flex', justifyContent: 'space-between', padding: '0 2rem' }}>
-                  <div style={{ textAlign: 'center', width: '220px' }}>
-                    <div style={{ borderBottom: '1px solid #0f172a', height: '40px', marginBottom: '0.5rem' }}></div>
-                    <span style={{ fontSize: '0.85rem', fontWeight: 700 }}>Partner Signature ({selectedPartner})</span>
+                <div className="print-only print-signatures-block" style={{ marginTop: '1.25rem', paddingTop: '0.75rem', display: 'flex', justifyContent: 'space-between', padding: '0 2rem' }}>
+                  <div style={{ textAlign: 'center', width: '240px' }}>
+                    <div style={{ borderBottom: '1.5px solid #0f172a', height: '36px', marginBottom: '0.4rem' }}></div>
+                    <div style={{ fontSize: '0.85rem', fontWeight: 700, color: '#0f172a' }}>{selectedPartner}</div>
+                    <div style={{ fontSize: '0.75rem', fontWeight: 600, color: '#475569' }}>Partner Signature</div>
                   </div>
-                  <div style={{ textAlign: 'center', width: '220px' }}>
-                    <div style={{ borderBottom: '1px solid #0f172a', height: '40px', marginBottom: '0.5rem' }}></div>
-                    <span style={{ fontSize: '0.85rem', fontWeight: 700 }}>Authorized Signatory (DKPT)</span>
+                  <div style={{ textAlign: 'center', width: '240px' }}>
+                    <div style={{ borderBottom: '1.5px solid #0f172a', height: '36px', marginBottom: '0.4rem' }}></div>
+                    <div style={{ fontSize: '0.85rem', fontWeight: 800, color: '#0f172a' }}>RAJIV PAL</div>
+                    <div style={{ fontSize: '0.75rem', fontWeight: 600, color: '#475569' }}>Authorized Signatory</div>
+                    <div style={{ fontSize: '0.7rem', fontWeight: 700, color: '#1e3a8a' }}>For DKPT EXPORTS PVT LTD</div>
                   </div>
                 </div>
-
               </div>
             )
           )}
@@ -1204,20 +1395,112 @@ const PartnerSheet = () => {
       )}
 
       {/* ========================================================================= */}
-      {/* POPUP / MODAL: RECORD PAYMENT TO PARTNER                                  */}
+      {/* MODAL: ADD EXPENSE / FIXED ITEM TO MONTHLY STATEMENT                      */}
+      {/* ========================================================================= */}
+      {showAddExpenseModal && (
+        <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(15, 23, 42, 0.6)', backdropFilter: 'blur(3px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: '1rem' }}>
+          <div className="glass-card" style={{ width: '100%', maxWidth: '460px', padding: '1.5rem', background: '#ffffff', borderRadius: '0.75rem', boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.1)' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem' }}>
+              <h3 style={{ fontSize: '1.1rem', fontWeight: 800, color: '#0f172a', margin: 0, display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                <Plus size={18} style={{ color: '#2563eb' }} /> Add Expense / Fixed Entitlement
+              </h3>
+              <button type="button" onClick={() => setShowAddExpenseModal(false)} style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: '#64748b' }}>
+                <X size={18} />
+              </button>
+            </div>
+            <p style={{ fontSize: '0.8rem', color: '#64748b', margin: '0 0 1rem 0' }}>
+              Add Monthly Salary, Vehicle EMI, or any period adjustment for <strong>{formatMonthName(activeViewMonth)}</strong>.
+            </p>
+
+            {/* Quick Select Pills */}
+            <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', marginBottom: '1rem' }}>
+              {['Monthly Salary', 'Car / Vehicle EMI', 'Monthly Adjustment'].map(preset => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => setNewExpenseDesc(preset)}
+                  style={{
+                    fontSize: '0.74rem',
+                    padding: '0.25rem 0.6rem',
+                    borderRadius: '1rem',
+                    border: '1px solid #bfdbfe',
+                    background: newExpenseDesc === preset ? '#2563eb' : '#eff6ff',
+                    color: newExpenseDesc === preset ? '#ffffff' : '#1e40af',
+                    fontWeight: 600,
+                    cursor: 'pointer'
+                  }}
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+
+            <form onSubmit={handleAddMonthlyExpense}>
+              <div style={{ marginBottom: '1rem' }}>
+                <label className="input-label" style={{ fontWeight: 600, fontSize: '0.825rem' }}>Description / Expense Head *</label>
+                <input
+                  type="text"
+                  className="input-field"
+                  placeholder="e.g. Monthly Salary, Car / Vehicle EMI, Bonus..."
+                  value={newExpenseDesc}
+                  onChange={(e) => setNewExpenseDesc(e.target.value)}
+                  style={{ width: '100%', fontWeight: 600 }}
+                  required
+                />
+              </div>
+
+              <div style={{ marginBottom: '1.25rem' }}>
+                <label className="input-label" style={{ fontWeight: 600, fontSize: '0.825rem' }}>Amount Payable (₹) *</label>
+                <input
+                  type="number"
+                  step="any"
+                  className="input-field"
+                  placeholder="0.00"
+                  value={newExpenseAmount}
+                  onChange={(e) => setNewExpenseAmount(e.target.value)}
+                  style={{ width: '100%', fontWeight: 700, fontSize: '1rem', color: '#b91c1c' }}
+                  required
+                />
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => setShowAddExpenseModal(false)}
+                  disabled={savingExpense}
+                  style={{ fontSize: '0.85rem' }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={savingExpense}
+                  style={{ fontSize: '0.85rem' }}
+                >
+                  {savingExpense ? 'Saving...' : 'Save Expense Item'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL: RECORD PARTNER DISBURSEMENT                                        */}
       {/* ========================================================================= */}
       {showAddPaymentForm && (
         <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(15, 23, 42, 0.6)', backdropFilter: 'blur(3px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: '1rem' }}>
           <div className="glass-card" style={{ width: '100%', maxWidth: '480px', padding: '1.5rem', background: '#ffffff', borderRadius: '0.75rem', boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.1)' }}>
             <h3 style={{ fontSize: '1.15rem', fontWeight: 800, color: '#0f172a', margin: '0 0 0.5rem 0', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-              <CreditCard size={20} style={{ color: '#16a34a' }} /> Record Payment to Partner
+              <CreditCard size={20} style={{ color: '#16a34a' }} /> Record Partner Disbursement
             </h3>
             <p style={{ fontSize: '0.8rem', color: '#64748b', margin: '0 0 1.25rem 0' }}>
-              Company dwara partner ko chukaye gaye paise (Payment / Reimbursement)
+              Record company remittance or reimbursement disbursed to partner against a settlement period
             </p>
 
             <form onSubmit={handleSavePayment}>
-              {/* Partner */}
               <div style={{ marginBottom: '1rem' }}>
                 <label className="input-label" style={{ fontWeight: 600, fontSize: '0.825rem' }}>Partner</label>
                 <input
@@ -1229,10 +1512,9 @@ const PartnerSheet = () => {
                 />
               </div>
 
-              {/* Target Settlement Month */}
               <div style={{ marginBottom: '1rem' }}>
                 <label className="input-label" style={{ fontWeight: 600, fontSize: '0.825rem' }}>
-                  Kis Month Ke Hisaab Ke Against Diya? (Target Settlement Month) *
+                  Target Settlement Period *
                 </label>
                 <select
                   className="input-field"
@@ -1246,14 +1528,13 @@ const PartnerSheet = () => {
                   ))}
                 </select>
                 <span style={{ fontSize: '0.72rem', color: '#64748b' }}>
-                  Yeh payment is selected month ke settlement me credit hogi.
+                  This disbursement will be credited toward the selected settlement period.
                 </span>
               </div>
 
-              {/* Payment Date */}
               <div style={{ marginBottom: '1rem' }}>
                 <label className="input-label" style={{ fontWeight: 600, fontSize: '0.825rem' }}>
-                  Payment Date (Kis Date Ko Diya?) *
+                  Disbursement Date *
                 </label>
                 <input
                   type="date"
@@ -1265,10 +1546,9 @@ const PartnerSheet = () => {
                 />
               </div>
 
-              {/* Amount */}
               <div style={{ marginBottom: '1rem' }}>
                 <label className="input-label" style={{ fontWeight: 600, fontSize: '0.825rem' }}>
-                  Payment Amount (₹) *
+                  Disbursement Amount (₹) *
                 </label>
                 <input
                   type="number"
@@ -1282,22 +1562,20 @@ const PartnerSheet = () => {
                 />
               </div>
 
-              {/* Mode / Remarks */}
               <div style={{ marginBottom: '1.25rem' }}>
                 <label className="input-label" style={{ fontWeight: 600, fontSize: '0.825rem' }}>
-                  Bank Details / Mode / Remarks
+                  Payment Mode / Bank Reference / Remarks
                 </label>
                 <input
                   type="text"
                   className="input-field"
-                  placeholder="e.g. Bank Transfer, Malik Creation TRF, Cheque No..."
+                  placeholder="e.g. NEFT / RTGS, Cheque No, Bank Transfer..."
                   value={newPaymentMode}
                   onChange={(e) => setNewPaymentMode(e.target.value)}
                   style={{ width: '100%' }}
                 />
               </div>
 
-              {/* Modal Buttons */}
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
                 <button
                   type="button"
@@ -1314,14 +1592,13 @@ const PartnerSheet = () => {
                   disabled={savingPayment}
                   style={{ fontSize: '0.85rem', background: '#16a34a', borderColor: '#16a34a' }}
                 >
-                  {savingPayment ? 'Saving...' : 'Save Payment'}
+                  {savingPayment ? 'Saving...' : 'Save Disbursement'}
                 </button>
               </div>
             </form>
           </div>
         </div>
       )}
-
     </div>
   );
 };

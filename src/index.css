@@ -350,20 +350,28 @@ tfoot td {
 }
 
 /* Print Styles */
-.print-only {
+.print-only,
+.print-only-inline {
   display: none;
 }
 
 @media print {
-  body {
+  @page {
+    size: A4 portrait;
+    margin: 7mm 8mm;
+  }
+  body, html, #root {
     background-color: white !important;
     color: black !important;
-    font-size: 10pt !important;
+    font-size: 9pt !important;
     padding: 0 !important;
     margin: 0 !important;
   }
   .print-only {
     display: block !important;
+  }
+  .print-only-inline {
+    display: inline !important;
   }
   .sidebar, .page-header, .no-print, button, input[type="button"], select, .search-box {
     display: none !important;
@@ -379,14 +387,21 @@ tfoot td {
     overflow: visible !important;
     width: 100% !important;
   }
+  .partner-sheet-container {
+    padding: 0 !important;
+    margin: 0 !important;
+    padding-bottom: 0 !important;
+    margin-bottom: 0 !important;
+    max-width: 100% !important;
+  }
   .glass-card {
     box-shadow: none !important;
     border: 1px solid #cbd5e1 !important;
     background: white !important;
     break-inside: auto !important;
     page-break-inside: auto !important;
-    margin-bottom: 1.25rem !important;
-    padding: 0.75rem !important;
+    margin-bottom: 0.65rem !important;
+    padding: 0.5rem 0.75rem !important;
   }
   .voucher-table-scroll,
   .table-container {
@@ -411,12 +426,23 @@ tfoot td {
   td, th {
     color: black !important;
     border: 1px solid #cbd5e1 !important;
-    padding: 0.35rem 0.5rem !important;
+    padding: 0.2rem 0.4rem !important;
+    font-size: 8pt !important;
+    line-height: 1.2 !important;
   }
   th {
     background-color: #f1f5f9 !important;
     color: #0f172a !important;
     font-weight: 700 !important;
+  }
+  input.input-field {
+    border: none !important;
+    background: transparent !important;
+    padding: 0 !important;
+    box-shadow: none !important;
+    font-size: 8pt !important;
+    color: black !important;
+    font-family: inherit !important;
   }
   h1, h2, h3, h4, p, span {
     color: black !important;
@@ -424,9 +450,19 @@ tfoot td {
   .settlement-banner {
     break-inside: avoid !important;
     page-break-inside: avoid !important;
-    border: 2px solid #0f172a !important;
-    margin-top: 1.25rem !important;
-    padding: 0.75rem 1rem !important;
+    border: 1.5px solid #0f172a !important;
+    margin-top: 0.75rem !important;
+    margin-bottom: 0.4rem !important;
+    padding: 0.5rem 0.75rem !important;
+  }
+  .print-signatures-block {
+    display: flex !important;
+    justify-content: space-between !important;
+    margin-top: 0.85rem !important;
+    margin-bottom: 0 !important;
+    padding: 0.25rem 1.5rem !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
   }
   .print-input-text {
     display: block !important;

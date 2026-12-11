@@ -1,6 +1,6 @@
 import React from 'react';
 import { NavLink } from 'react-router-dom';
-import { LayoutDashboard, ArrowRightLeft, FileText, Settings, Users, Package, CalendarDays, IndianRupee, LogOut, Wallet, Receipt, ShoppingCart, PieChart, Briefcase } from 'lucide-react';
+import { LayoutDashboard, ArrowRightLeft, FileText, Settings, Users, Package, CalendarDays, IndianRupee, LogOut, Wallet, Receipt, ShoppingCart, PieChart, Briefcase, Lock } from 'lucide-react';
 
 const Sidebar = ({ onLogout }) => {
   return (
@@ -104,6 +104,14 @@ const Sidebar = ({ onLogout }) => {
         >
           <Briefcase size={18} />
           Partners
+        </NavLink>
+
+        <NavLink 
+          to="/partner-capital" 
+          className={({ isActive }) => isActive ? 'nav-item active' : 'nav-item'}
+        >
+          <Lock size={18} />
+          Partner Capital
         </NavLink>
 
         <NavLink 
