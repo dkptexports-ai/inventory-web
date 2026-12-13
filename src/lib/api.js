@@ -444,18 +444,25 @@ export async function saveSalaryPayment(payload) {
   return true;
 }
 
-export async function getSalaryPayments() {
-  const { data, error } = await supabase.from('salary_payments').select('*, companies(name)');
+export async function getSalaryPayments(options = {}) {
+  const cols = options.columns || '*, companies(name)';
+  let query = supabase.from('salary_payments').select(cols);
+  if (options.startDate) query = query.gte('payment_date', options.startDate);
+  if (options.endDate) query = query.lte('payment_date', options.endDate);
+  const { data, error } = await query;
   if (error) throw error;
   return data;
 }
 
 // Partner Ledgers
-export async function getPartnerLedger(partnerName) {
-  let query = supabase.from('partner_ledgers').select('*');
+export async function getPartnerLedger(partnerName, options = {}) {
+  const cols = options.columns || '*';
+  let query = supabase.from('partner_ledgers').select(cols);
   if (partnerName) {
     query = query.ilike('partner_name', `%${partnerName}%`);
   }
+  if (options.startDate) query = query.gte('date', options.startDate);
+  if (options.endDate) query = query.lte('date', options.endDate);
   const { data, error } = await query
     .order('date', { ascending: true })
     .order('created_at', { ascending: true });
@@ -703,9 +710,12 @@ export async function recordPartnerPayment({ partnerName, targetMonth, paymentDa
 }
 
 // Customer Receipts
-export async function getCustomerReceipts() {
-  const { data, error } = await supabase.from('customer_receipts')
-    .select('*')
+export async function getCustomerReceipts(options = {}) {
+  const cols = options.columns || '*';
+  let query = supabase.from('customer_receipts').select(cols);
+  if (options.startDate) query = query.gte('date', options.startDate);
+  if (options.endDate) query = query.lte('date', options.endDate);
+  const { data, error } = await query
     .order('date', { ascending: false })
     .order('created_at', { ascending: false });
   if (error) throw error;
@@ -725,9 +735,12 @@ export async function deleteCustomerReceipt(id) {
 }
 
 // Purchase Register
-export async function getPurchaseRegister() {
-  const { data, error } = await supabase.from('purchase_register')
-    .select('*')
+export async function getPurchaseRegister(options = {}) {
+  const cols = options.columns || '*';
+  let query = supabase.from('purchase_register').select(cols);
+  if (options.startDate) query = query.gte('date', options.startDate);
+  if (options.endDate) query = query.lte('date', options.endDate);
+  const { data, error } = await query
     .order('date', { ascending: false })
     .order('created_at', { ascending: false });
   if (error) throw error;
@@ -812,7 +825,7 @@ export async function getPartnerCapitalSettings() {
   try {
     const { data, error } = await supabase
       .from('partner_capital_settings')
-      .select('*')
+      .select('id, pin_code, partner_a_name, partner_b_name, partner_a_ratio, partner_b_ratio')
       .limit(1);
 
     if (error) {
@@ -840,7 +853,7 @@ export async function getPartnerCapitalSettings() {
         partner_a_ratio: DEFAULT_CAPITAL_SETTINGS.partner_a_ratio,
         partner_b_ratio: DEFAULT_CAPITAL_SETTINGS.partner_b_ratio
       }])
-      .select();
+      .select('id, pin_code, partner_a_name, partner_b_name, partner_a_ratio, partner_b_ratio');
 
     if (insError) throw insError;
     return { settings: inserted[0], isLocalFallback: false };
@@ -887,26 +900,38 @@ export async function updatePartnerCapitalSettings(settingsPayload, isLocalFallb
   return data && data[0] ? data[0] : { ...settingsPayload, ...clean };
 }
 
-export async function getPartnerCapitalEntries() {
+export async function getPartnerCapitalEntries(partnerName = null) {
   try {
-    const { data, error } = await supabase
+    let query = supabase
       .from('partner_capital_entries')
-      .select('*')
+      .select('id, entry_date, partner_name, entry_type, direction, amount, description, reference_no, created_at')
       .order('entry_date', { ascending: true })
       .order('created_at', { ascending: true });
 
+    if (partnerName) {
+      query = query.eq('partner_name', partnerName);
+    }
+
+    const { data, error } = await query;
+
     if (error) {
       if (isTableMissingError(error)) {
-        const local = localStorage.getItem('dkpt_partner_capital_entries');
-        return { entries: local ? JSON.parse(local) : [], isLocalFallback: true };
+        const local = JSON.parse(localStorage.getItem('dkpt_partner_capital_entries') || '[]');
+        return {
+          entries: partnerName ? local.filter(e => e.partner_name === partnerName) : local,
+          isLocalFallback: true
+        };
       }
       throw error;
     }
     return { entries: data || [], isLocalFallback: false };
   } catch (err) {
     console.warn('getPartnerCapitalEntries fallback:', err.message);
-    const local = localStorage.getItem('dkpt_partner_capital_entries');
-    return { entries: local ? JSON.parse(local) : [], isLocalFallback: true };
+    const local = JSON.parse(localStorage.getItem('dkpt_partner_capital_entries') || '[]');
+    return {
+      entries: partnerName ? local.filter(e => e.partner_name === partnerName) : local,
+      isLocalFallback: true
+    };
   }
 }
 
@@ -936,7 +961,7 @@ export async function addPartnerCapitalEntry(payload, isLocalFallback = false) {
   const { data, error } = await supabase
     .from('partner_capital_entries')
     .insert(rows)
-    .select();
+    .select('id, entry_date, partner_name, entry_type, direction, amount, description, reference_no, created_at');
 
   if (error) throw error;
   return data;
@@ -955,18 +980,86 @@ export async function updatePartnerCapitalEntry(id, payload, isLocalFallback = f
 
   if (isLocalFallback || String(id).startsWith('local_')) {
     const existing = JSON.parse(localStorage.getItem('dkpt_partner_capital_entries') || '[]');
-    const updated = existing.map(item => item.id === id ? { ...item, ...clean } : item);
+    let updatedRow = null;
+    const updated = existing.map(item => {
+      if (item.id === id) {
+        updatedRow = { ...item, ...clean };
+        return updatedRow;
+      }
+      return item;
+    });
     localStorage.setItem('dkpt_partner_capital_entries', JSON.stringify(updated));
-    return true;
+    return updatedRow || { id, ...clean };
   }
 
-  const { error } = await supabase
+  const { data, error } = await supabase
     .from('partner_capital_entries')
     .update(clean)
-    .eq('id', id);
+    .eq('id', id)
+    .select('id, entry_date, partner_name, entry_type, direction, amount, description, reference_no, created_at');
 
   if (error) throw error;
-  return true;
+  return data && data[0] ? data[0] : { id, ...clean };
+}
+
+export async function postPnlShareToPartnerCapital({ partnerName, entryDate, amount, isProfit, periodLabel, refKey }) {
+  const numericAmt = Math.abs(Number(amount) || 0);
+  if (numericAmt <= 0) {
+    throw new Error('P&L share amount is zero. Nothing to adjust.');
+  }
+
+  const payload = {
+    entry_date: entryDate,
+    partner_name: partnerName,
+    entry_type: isProfit ? 'pnl_profit' : 'pnl_loss',
+    direction: isProfit ? 'credit' : 'debit',
+    amount: Number(numericAmt.toFixed(2)),
+    description: isProfit
+      ? `${periodLabel} P&L Profit Share Adjusted (1/3)`
+      : `${periodLabel} P&L Loss Share Added (1/3)`,
+    reference_no: refKey
+  };
+
+  try {
+    // Lightweight duplicate check on reference_no + partner_name (only 1 column, max 1 row)
+    const { data: existing, error: chkErr } = await supabase
+      .from('partner_capital_entries')
+      .select('id')
+      .eq('partner_name', partnerName)
+      .eq('reference_no', refKey)
+      .limit(1);
+
+    if (chkErr) {
+      if (isTableMissingError(chkErr)) {
+        const local = JSON.parse(localStorage.getItem('dkpt_partner_capital_entries') || '[]');
+        const dup = local.find(r => r.partner_name === partnerName && r.reference_no === refKey);
+        if (dup) {
+          throw new Error(`Already posted to Capital Sheet for ${periodLabel} (${refKey}).`);
+        }
+        const created = await addPartnerCapitalEntry(payload, true);
+        return { entry: created[0], isLocalFallback: true };
+      }
+      throw chkErr;
+    }
+
+    if (existing && existing.length > 0) {
+      throw new Error(`Already posted to Capital Sheet for ${periodLabel} (${refKey}). Delete the old entry first if re-posting.`);
+    }
+
+    const created = await addPartnerCapitalEntry(payload, false);
+    return { entry: created[0], isLocalFallback: false };
+  } catch (err) {
+    if (isTableMissingError(err)) {
+      const local = JSON.parse(localStorage.getItem('dkpt_partner_capital_entries') || '[]');
+      const dup = local.find(r => r.partner_name === partnerName && r.reference_no === refKey);
+      if (dup) {
+        throw new Error(`Already posted to Capital Sheet for ${periodLabel} (${refKey}).`);
+      }
+      const created = await addPartnerCapitalEntry(payload, true);
+      return { entry: created[0], isLocalFallback: true };
+    }
+    throw err;
+  }
 }
 
 export async function deletePartnerCapitalEntry(id, isLocalFallback = false) {

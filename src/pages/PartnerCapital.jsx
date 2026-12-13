@@ -11,7 +11,6 @@ import {
   Lock,
   Unlock,
   ShieldCheck,
-  Settings,
   Plus,
   Trash2,
   Edit2,
@@ -21,15 +20,14 @@ import {
   RotateCcw,
   CheckCircle2,
   AlertCircle,
-  TrendingUp,
-  ArrowRightLeft,
   Landmark,
-  Search,
   Eye,
   EyeOff,
   X,
   Copy,
-  CloudUpload
+  CloudUpload,
+  KeyRound,
+  User
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 
@@ -41,12 +39,15 @@ const formatDate = (dateStr) => {
 };
 
 const ENTRY_TYPE_META = {
-  opening: { label: 'Opening Capital', short: 'Opening', defaultDir: 'credit', color: '#1e40af', bg: '#eff6ff' },
-  machinery_asset: { label: 'Machinery / Asset Investment', short: 'Machinery / Asset', defaultDir: 'credit', color: '#0369a1', bg: '#e0f2fe' },
-  cash_bank: { label: 'Cash / Bank Capital Infused', short: 'Cash / Bank In', defaultDir: 'credit', color: '#15803d', bg: '#dcfce7' },
-  profit_retained: { label: 'Profit / Earning Recovery Credit', short: 'Profit Recovery', defaultDir: 'credit', color: '#7c3aed', bg: '#f5f3ff' },
-  equalization_transfer: { label: 'Direct Inter-Partner Equalization', short: 'Partner Transfer', defaultDir: 'credit', color: '#b45309', bg: '#fef3c7' },
-  withdrawal: { label: 'Capital Withdrawal / Drawings', short: 'Withdrawal', defaultDir: 'debit', color: '#b91c1c', bg: '#fee2e2' }
+  opening: { label: 'Opening Balance Receivable', short: 'Opening', dir: 'debit', color: '#1e40af', bg: '#eff6ff' },
+  investment_due: { label: 'New Machinery / Investment Share Due', short: 'New Investment', dir: 'debit', color: '#0369a1', bg: '#e0f2fe' },
+  pnl_profit: { label: 'Monthly P&L Profit Share Adjusted', short: 'P&L Profit', dir: 'credit', color: '#15803d', bg: '#dcfce7' },
+  pnl_loss: { label: 'Monthly P&L Loss Share Added', short: 'P&L Loss', dir: 'debit', color: '#b91c1c', bg: '#fee2e2' },
+  cash_paid: { label: 'Direct Cash / Bank Paid by Partner', short: 'Cash / Bank Paid', dir: 'credit', color: '#7c3aed', bg: '#f5f3ff' },
+  // Legacy compatibility labels
+  machinery_asset: { label: 'Machinery / Asset Share', short: 'Machinery', dir: 'debit', color: '#0369a1', bg: '#e0f2fe' },
+  profit_retained: { label: 'Profit Share Adjusted', short: 'P&L Profit', dir: 'credit', color: '#15803d', bg: '#dcfce7' },
+  cash_bank: { label: 'Cash / Bank Paid', short: 'Cash / Bank', dir: 'credit', color: '#7c3aed', bg: '#f5f3ff' }
 };
 
 const SUPABASE_SETUP_SQL = `-- Run once in Supabase SQL Editor for Cloud Sync
@@ -83,7 +84,7 @@ DROP POLICY IF EXISTS "Allow public read/write on partner_capital_entries" ON pa
 CREATE POLICY "Allow public read/write on partner_capital_entries" ON partner_capital_entries FOR ALL USING (true) WITH CHECK (true);`;
 
 const PartnerCapital = () => {
-  // PIN Lock State
+  // PIN Gate
   const [isUnlocked, setIsUnlocked] = useState(
     () => sessionStorage.getItem('dkpt_capital_unlocked') === 'true'
   );
@@ -91,7 +92,7 @@ const PartnerCapital = () => {
   const [showPinText, setShowPinText] = useState(false);
   const [pinError, setPinError] = useState('');
 
-  // Data & Settings State
+  // Settings & Data
   const [settings, setSettings] = useState({
     id: 'local-default',
     pin_code: '1234',
@@ -100,45 +101,74 @@ const PartnerCapital = () => {
     partner_a_ratio: 66.6667,
     partner_b_ratio: 33.3333
   });
+  const [selectedPartner, setSelectedPartner] = useState('KARAMBIR GAHALYAN');
   const [entries, setEntries] = useState([]);
   const [isLocalFallback, setIsLocalFallback] = useState(false);
   const [loading, setLoading] = useState(true);
   const [statusMsg, setStatusMsg] = useState('');
 
-  // Filters
-  const [activeTab, setActiveTab] = useState('all'); // 'all' | 'partner_a' | 'partner_b' | 'recovery'
-  const [searchQuery, setSearchQuery] = useState('');
+  // Modal: Opening Balance
+  const [showOpeningModal, setShowOpeningModal] = useState(false);
+  const [openDate, setOpenDate] = useState(new Date().toISOString().split('T')[0]);
+  const [openAmount, setOpenAmount] = useState('');
+  const [openDesc, setOpenDesc] = useState('Opening Capital Investment Share Receivable');
+  const [savingOpening, setSavingOpening] = useState(false);
 
-  // Modal: Add / Edit Capital Entry
+  // Modal: Add / Edit Entry
   const [showEntryModal, setShowEntryModal] = useState(false);
   const [editingEntryId, setEditingEntryId] = useState(null);
   const [formDate, setFormDate] = useState(new Date().toISOString().split('T')[0]);
-  const [formPartner, setFormPartner] = useState('ANIL MALIK');
-  const [formType, setFormType] = useState('machinery_asset');
+  const [formType, setFormType] = useState('cash_paid');
   const [formAmount, setFormAmount] = useState('');
   const [formDesc, setFormDesc] = useState('');
   const [formRef, setFormRef] = useState('');
   const [savingEntry, setSavingEntry] = useState(false);
 
-  // Modal: First-Time Opening Capital Setup
-  const [showOpeningModal, setShowOpeningModal] = useState(false);
-  const [openDate, setOpenDate] = useState(new Date().toISOString().split('T')[0]);
-  const [openAmtA, setOpenAmtA] = useState('');
-  const [openDescA, setOpenDescA] = useState('Opening Capital (Machinery, Setup & Prior Investment)');
-  const [openAmtB, setOpenAmtB] = useState('');
-  const [openDescB, setOpenDescB] = useState('Opening Capital (Prior Contribution)');
-  const [savingOpening, setSavingOpening] = useState(false);
+  // Modal: Change PIN
+  const [showPinModal, setShowPinModal] = useState(false);
+  const [newPinValue, setNewPinValue] = useState('');
+  const [savingPin, setSavingPin] = useState(false);
 
-  // Modal: Settings (Ratio & PIN)
-  const [showSettingsModal, setShowSettingsModal] = useState(false);
-  const [cfgPartnerA, setCfgPartnerA] = useState('ANIL MALIK');
-  const [cfgPartnerB, setCfgPartnerB] = useState('KARAMBIR GAHALYAN');
-  const [cfgRatioA, setCfgRatioA] = useState('66.6667');
-  const [cfgRatioB, setCfgRatioB] = useState('33.3333');
-  const [cfgNewPin, setCfgNewPin] = useState('');
-  const [savingSettings, setSavingSettings] = useState(false);
+  // Step 1 (Egress optimization): Load ONLY lightweight settings while locked
+  useEffect(() => {
+    loadSettingsOnly();
+  }, []);
 
-  // Check if local browser trial entries exist ready to sync when DB table is created
+  // Step 2 (Egress optimization): Fetch entries ONLY after unlocked, and ONLY for selectedPartner
+  useEffect(() => {
+    if (isUnlocked && selectedPartner) {
+      loadEntriesForPartner(selectedPartner);
+    }
+  }, [isUnlocked, selectedPartner]);
+
+  const loadSettingsOnly = async () => {
+    try {
+      setLoading(true);
+      const cfgRes = await getPartnerCapitalSettings();
+      if (cfgRes?.settings) {
+        setSettings(cfgRes.settings);
+      }
+      setIsLocalFallback(Boolean(cfgRes?.isLocalFallback));
+    } catch (err) {
+      console.error('Failed to load settings:', err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const loadEntriesForPartner = async (partnerName) => {
+    try {
+      setLoading(true);
+      const entRes = await getPartnerCapitalEntries(partnerName);
+      setEntries(entRes?.entries || []);
+      setIsLocalFallback(prev => prev || Boolean(entRes?.isLocalFallback));
+    } catch (err) {
+      console.error('Failed to load capital entries:', err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const hasUnsyncedLocalEntries = useMemo(() => {
     if (isLocalFallback) return false;
     try {
@@ -148,30 +178,6 @@ const PartnerCapital = () => {
       return false;
     }
   }, [isLocalFallback, entries]);
-
-  useEffect(() => {
-    loadAllData();
-  }, []);
-
-  const loadAllData = async () => {
-    try {
-      setLoading(true);
-      const [cfgRes, entRes] = await Promise.all([
-        getPartnerCapitalSettings(),
-        getPartnerCapitalEntries()
-      ]);
-      if (cfgRes?.settings) {
-        setSettings(cfgRes.settings);
-        setFormPartner(cfgRes.settings.partner_a_name);
-      }
-      setEntries(entRes?.entries || []);
-      setIsLocalFallback(Boolean(cfgRes?.isLocalFallback || entRes?.isLocalFallback));
-    } catch (err) {
-      console.error('Failed to load Partner Capital data:', err);
-    } finally {
-      setLoading(false);
-    }
-  };
 
   const handleUnlock = (e) => {
     e.preventDefault();
@@ -188,21 +194,21 @@ const PartnerCapital = () => {
   const handleLockSheet = () => {
     sessionStorage.removeItem('dkpt_capital_unlocked');
     setIsUnlocked(false);
+    setEntries([]);
     setPinInput('');
     setPinError('');
   };
 
-  // Sync local trial entries to Supabase after SQL setup
   const handleSyncLocalToCloud = async () => {
     try {
       const local = JSON.parse(localStorage.getItem('dkpt_partner_capital_entries') || '[]');
       if (!local.length) return;
-      if (!window.confirm(`Upload ${local.length} local trial entries to Supabase Cloud?`)) return;
+      if (!window.confirm(`Upload ${local.length} local entries to Supabase Cloud?`)) return;
       setLoading(true);
       await addPartnerCapitalEntry(local, false);
       localStorage.removeItem('dkpt_partner_capital_entries');
-      await loadAllData();
-      setStatusMsg('Local trial entries synced permanently to Supabase Cloud.');
+      await loadEntriesForPartner(selectedPartner);
+      setStatusMsg('Local entries synced permanently to Supabase Cloud.');
       setTimeout(() => setStatusMsg(''), 4000);
     } catch (err) {
       alert('Sync failed: ' + (err.message || 'Error'));
@@ -213,162 +219,132 @@ const PartnerCapital = () => {
 
   const handleCopySql = () => {
     navigator.clipboard.writeText(SUPABASE_SETUP_SQL);
-    setStatusMsg('SQL script copied! Paste and Run it in Supabase Dashboard -> SQL Editor, then click Refresh.');
+    setStatusMsg('SQL copied! Paste & Run in Supabase Dashboard -> SQL Editor, then click Refresh.');
     setTimeout(() => setStatusMsg(''), 6000);
   };
 
-  // Partner Names & Ratios
-  const partnerA = settings.partner_a_name || 'ANIL MALIK';
-  const partnerB = settings.partner_b_name || 'KARAMBIR GAHALYAN';
-  const ratioSum = (Number(settings.partner_a_ratio) || 0) + (Number(settings.partner_b_ratio) || 0) || 100;
-  const shareA = (Number(settings.partner_a_ratio) || 66.6667) / ratioSum;
-  const shareB = (Number(settings.partner_b_ratio) || 33.3333) / ratioSum;
-
-  // Enrich entries with per-partner running balance & calculate equalization summary
-  const { enrichedEntries, summary } = useMemo(() => {
-    let netA = 0;
-    let netB = 0;
-    let totalInA = 0;
-    let totalOutA = 0;
-    let totalInB = 0;
-    let totalOutB = 0;
-    let machineryTotal = 0;
-    let recoveryTotal = 0;
-
+  // Compute clean Passbook ledger & running balance
+  // Note: 'debit' = Capital Receivable Due (+), 'credit' = Adjusted via P&L / Cash Paid (-)
+  const { passbookRows, summary } = useMemo(() => {
     const sorted = [...entries].sort((a, b) => {
       const cmp = String(a.entry_date).localeCompare(String(b.entry_date));
       if (cmp !== 0) return cmp;
       return String(a.created_at || '').localeCompare(String(b.created_at || ''));
     });
 
-    const enriched = sorted.map((row) => {
+    let runningBalance = 0;
+    let totalDue = 0;
+    let totalAdjusted = 0;
+
+    const rows = sorted.map((row) => {
       const amt = Number(row.amount) || 0;
-      const isCredit = row.direction === 'credit';
-      const signed = isCredit ? amt : -amt;
-
-      if (row.entry_type === 'machinery_asset' && isCredit) machineryTotal += amt;
-      if ((row.entry_type === 'profit_retained' || row.entry_type === 'equalization_transfer') && isCredit) {
-        recoveryTotal += amt;
-      }
-
-      let partnerRunning = 0;
-      if (row.partner_name === partnerA) {
-        netA += signed;
-        if (isCredit) totalInA += amt;
-        else totalOutA += amt;
-        partnerRunning = netA;
+      const isDue = row.direction === 'debit';
+      if (isDue) {
+        totalDue += amt;
+        runningBalance += amt;
       } else {
-        netB += signed;
-        if (isCredit) totalInB += amt;
-        else totalOutB += amt;
-        partnerRunning = netB;
+        totalAdjusted += amt;
+        runningBalance -= amt;
       }
-
-      return { ...row, amount: amt, partnerRunning };
+      return {
+        ...row,
+        amount: amt,
+        isDue,
+        runningBalance
+      };
     });
 
-    const totalPool = netA + netB;
-    const reqA = totalPool * shareA;
-    const reqB = totalPool * shareB;
-    const diffA = netA - reqA; // + means Surplus (Over-Invested), - means Shortfall
-    const diffB = netB - reqB;
-
-    // Identify Over-Invested vs Under-Invested Partner
-    let overPartner = partnerA;
-    let underPartner = partnerB;
-    let settlementTransferNeeded = 0; // Direct equalization / withdrawal needed
-    let zeroWithdrawalInfuseNeeded = 0; // Fresh capital needed by under-invested partner without over-partner withdrawing
-    let alignmentPercent = 100;
-
-    if (Math.abs(diffA) >= 1) {
-      if (diffA > 0) {
-        overPartner = partnerA;
-        underPartner = partnerB;
-        settlementTransferNeeded = diffA;
-        const idealTotalFromA = shareA > 0 ? netA / shareA : 0;
-        const requiredBToMatchA = idealTotalFromA * shareB;
-        zeroWithdrawalInfuseNeeded = Math.max(0, requiredBToMatchA - netB);
-        alignmentPercent = requiredBToMatchA > 0
-          ? Math.min(100, Math.max(0, (netB / requiredBToMatchA) * 100))
-          : 100;
-      } else {
-        overPartner = partnerB;
-        underPartner = partnerA;
-        settlementTransferNeeded = diffB;
-        const idealTotalFromB = shareB > 0 ? netB / shareB : 0;
-        const requiredAToMatchB = idealTotalFromB * shareA;
-        zeroWithdrawalInfuseNeeded = Math.max(0, requiredAToMatchB - netA);
-        alignmentPercent = requiredAToMatchB > 0
-          ? Math.min(100, Math.max(0, (netA / requiredAToMatchB) * 100))
-          : 100;
-      }
-    }
+    const progressPct = totalDue > 0
+      ? Math.min(100, Math.max(0, (totalAdjusted / totalDue) * 100))
+      : (totalAdjusted > 0 ? 100 : 0);
 
     return {
-      enrichedEntries: enriched,
+      passbookRows: rows,
       summary: {
-        netA,
-        netB,
-        totalInA,
-        totalOutA,
-        totalInB,
-        totalOutB,
-        totalPool,
-        reqA,
-        reqB,
-        diffA,
-        diffB,
-        machineryTotal,
-        recoveryTotal,
-        overPartner,
-        underPartner,
-        settlementTransferNeeded,
-        zeroWithdrawalInfuseNeeded,
-        alignmentPercent
+        totalDue,
+        totalAdjusted,
+        remainingBalance: totalDue - totalAdjusted,
+        progressPct
       }
     };
-  }, [entries, partnerA, partnerB, shareA, shareB]);
+  }, [entries]);
 
-  const filteredEntries = useMemo(() => {
-    return enrichedEntries.filter((row) => {
-      if (activeTab === 'partner_a' && row.partner_name !== partnerA) return false;
-      if (activeTab === 'partner_b' && row.partner_name !== partnerB) return false;
-      if (activeTab === 'recovery' && row.entry_type !== 'profit_retained' && row.entry_type !== 'equalization_transfer') {
-        return false;
-      }
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase();
-        return (
-          (row.description && row.description.toLowerCase().includes(q)) ||
-          (row.partner_name && row.partner_name.toLowerCase().includes(q)) ||
-          (row.reference_no && row.reference_no.toLowerCase().includes(q)) ||
-          String(row.amount).includes(q)
+  // Open / Save Opening Balance (Updates React state directly -> 0 extra read egress)
+  const handleOpenOpeningModal = () => {
+    const existing = entries.find(e => e.entry_type === 'opening');
+    setOpenDate(existing?.entry_date || new Date().toISOString().split('T')[0]);
+    setOpenAmount(existing ? String(existing.amount) : '');
+    setOpenDesc(existing?.description || 'Opening Capital Investment Share Receivable');
+    setShowOpeningModal(true);
+  };
+
+  const handleSaveOpening = async (e) => {
+    e.preventDefault();
+    const numeric = Number(openAmount) || 0;
+    if (numeric <= 0) {
+      alert('Please enter a valid Opening Balance amount.');
+      return;
+    }
+
+    try {
+      setSavingOpening(true);
+      const existing = entries.find(row => row.entry_type === 'opening');
+
+      if (existing) {
+        const updated = await updatePartnerCapitalEntry(
+          existing.id,
+          {
+            entry_date: openDate,
+            partner_name: selectedPartner,
+            entry_type: 'opening',
+            direction: 'debit',
+            amount: numeric,
+            description: openDesc.trim() || 'Opening Capital Investment Share Receivable',
+            reference_no: 'OPENING'
+          },
+          isLocalFallback
         );
+        setEntries(prev => prev.map(r => (r.id === existing.id ? updated : r)));
+      } else {
+        const created = await addPartnerCapitalEntry(
+          {
+            entry_date: openDate,
+            partner_name: selectedPartner,
+            entry_type: 'opening',
+            direction: 'debit',
+            amount: numeric,
+            description: openDesc.trim() || 'Opening Capital Investment Share Receivable',
+            reference_no: 'OPENING'
+          },
+          isLocalFallback
+        );
+        setEntries(prev => [...prev, ...(created || [])]);
       }
-      return true;
-    });
-  }, [enrichedEntries, activeTab, searchQuery, partnerA, partnerB]);
 
-  // Open Modal: Add Entry (or quick Gradual Recovery)
-  const openAddModal = (presetType = 'machinery_asset', presetPartner = partnerA) => {
+      setShowOpeningModal(false);
+      setStatusMsg('Opening Capital Balance saved.');
+      setTimeout(() => setStatusMsg(''), 3500);
+    } catch (err) {
+      alert('Failed to save opening balance: ' + (err.message || 'Error'));
+    } finally {
+      setSavingOpening(false);
+    }
+  };
+
+  // Add / Edit Entry
+  const openAddEntryModal = () => {
     setEditingEntryId(null);
     setFormDate(new Date().toISOString().split('T')[0]);
-    setFormType(presetType);
-    setFormPartner(presetPartner);
+    setFormType('cash_paid');
     setFormAmount('');
-    setFormDesc(
-      presetType === 'profit_retained'
-        ? 'Gradual Capital Recovery via Retained Earnings / Profit Share'
-        : (presetType === 'equalization_transfer' ? 'Inter-Partner Capital Equalization Settlement' : '')
-    );
+    setFormDesc('');
     setFormRef('');
     setShowEntryModal(true);
   };
 
-  const openEditModal = (row) => {
+  const openEditEntryModal = (row) => {
     setEditingEntryId(row.id);
     setFormDate(row.entry_date);
-    setFormPartner(row.partner_name);
     setFormType(row.entry_type);
     setFormAmount(String(row.amount));
     setFormDesc(row.description);
@@ -383,75 +359,33 @@ const PartnerCapital = () => {
       return;
     }
     if (!formDesc.trim()) {
-      alert('Please enter a description or asset/recovery detail.');
+      alert('Please enter description / particulars.');
       return;
     }
 
+    const direction = ENTRY_TYPE_META[formType]?.dir || 'credit';
+    const payload = {
+      entry_date: formDate,
+      partner_name: selectedPartner,
+      entry_type: formType,
+      direction,
+      amount: Number(formAmount),
+      description: formDesc.trim(),
+      reference_no: formRef.trim() || null
+    };
+
     try {
       setSavingEntry(true);
-      const amt = Number(formAmount);
-
       if (editingEntryId) {
-        const direction = ENTRY_TYPE_META[formType]?.defaultDir || 'credit';
-        await updatePartnerCapitalEntry(
-          editingEntryId,
-          {
-            entry_date: formDate,
-            partner_name: formPartner,
-            entry_type: formType,
-            direction,
-            amount: amt,
-            description: formDesc.trim(),
-            reference_no: formRef.trim() || null
-          },
-          isLocalFallback
-        );
-      } else if (formType === 'equalization_transfer') {
-        const receivingPartner = formPartner === partnerA ? partnerB : partnerA;
-        await addPartnerCapitalEntry(
-          [
-            {
-              entry_date: formDate,
-              partner_name: formPartner,
-              entry_type: 'equalization_transfer',
-              direction: 'credit',
-              amount: amt,
-              description: `${formDesc.trim()} (Paid to ${receivingPartner})`,
-              reference_no: formRef.trim() || null
-            },
-            {
-              entry_date: formDate,
-              partner_name: receivingPartner,
-              entry_type: 'equalization_transfer',
-              direction: 'debit',
-              amount: amt,
-              description: `${formDesc.trim()} (Received from ${formPartner})`,
-              reference_no: formRef.trim() || null
-            }
-          ],
-          isLocalFallback
-        );
+        const updated = await updatePartnerCapitalEntry(editingEntryId, payload, isLocalFallback);
+        setEntries(prev => prev.map(r => (r.id === editingEntryId ? updated : r)));
       } else {
-        const direction = ENTRY_TYPE_META[formType]?.defaultDir || 'credit';
-        await addPartnerCapitalEntry(
-          {
-            entry_date: formDate,
-            partner_name: formPartner,
-            entry_type: formType,
-            direction,
-            amount: amt,
-            description: formDesc.trim(),
-            reference_no: formRef.trim() || null
-          },
-          isLocalFallback
-        );
+        const created = await addPartnerCapitalEntry(payload, isLocalFallback);
+        setEntries(prev => [...prev, ...(created || [])]);
       }
-
-      await loadAllData();
       setShowEntryModal(false);
     } catch (err) {
-      console.error(err);
-      alert('Failed to save capital entry: ' + (err.message || 'Error'));
+      alert('Failed to save entry: ' + (err.message || 'Error'));
     } finally {
       setSavingEntry(false);
     }
@@ -459,177 +393,84 @@ const PartnerCapital = () => {
 
   const handleDeleteEntry = async (row) => {
     if (!window.confirm(
-      `Delete this capital ledger entry?\n\nDate: ${formatDate(row.entry_date)}\nPartner: ${row.partner_name}\nDescription: ${row.description}\nAmount: ₹ ${row.amount.toLocaleString('en-IN')}`
+      `Delete this entry?\n\nDate: ${formatDate(row.entry_date)}\nParticulars: ${row.description}\nAmount: ₹ ${row.amount.toLocaleString('en-IN')}`
     )) {
       return;
     }
     try {
       await deletePartnerCapitalEntry(row.id, isLocalFallback);
-      await loadAllData();
+      setEntries(prev => prev.filter(r => r.id !== row.id));
     } catch (err) {
       alert('Failed to delete entry: ' + (err.message || 'Error'));
     }
   };
 
-  // First-time Opening Capital Setup
-  const openOpeningSetupModal = () => {
-    const existingA = entries.find(e => e.entry_type === 'opening' && e.partner_name === partnerA);
-    const existingB = entries.find(e => e.entry_type === 'opening' && e.partner_name === partnerB);
-    setOpenDate(existingA?.entry_date || existingB?.entry_date || new Date().toISOString().split('T')[0]);
-    setOpenAmtA(existingA ? String(existingA.amount) : '');
-    setOpenDescA(existingA?.description || 'Opening Capital (Machinery, Setup & Prior Investment)');
-    setOpenAmtB(existingB ? String(existingB.amount) : '');
-    setOpenDescB(existingB?.description || 'Opening Capital (Prior Contribution)');
-    setShowOpeningModal(true);
-  };
-
-  const handleSaveOpeningCapital = async (e) => {
+  // Save Changed PIN
+  const handleSaveNewPin = async (e) => {
     e.preventDefault();
-    try {
-      setSavingOpening(true);
-      const existingA = entries.find(en => en.entry_type === 'opening' && en.partner_name === partnerA);
-      const existingB = entries.find(en => en.entry_type === 'opening' && en.partner_name === partnerB);
-
-      const upsertOne = async (existingRow, pName, amtVal, descVal) => {
-        const numeric = Number(amtVal) || 0;
-        if (existingRow) {
-          if (numeric <= 0) {
-            await deletePartnerCapitalEntry(existingRow.id, isLocalFallback);
-          } else {
-            await updatePartnerCapitalEntry(
-              existingRow.id,
-              {
-                entry_date: openDate,
-                partner_name: pName,
-                entry_type: 'opening',
-                direction: 'credit',
-                amount: numeric,
-                description: descVal.trim() || 'Opening Capital',
-                reference_no: 'OPENING'
-              },
-              isLocalFallback
-            );
-          }
-        } else if (numeric > 0) {
-          await addPartnerCapitalEntry(
-            {
-              entry_date: openDate,
-              partner_name: pName,
-              entry_type: 'opening',
-              direction: 'credit',
-              amount: numeric,
-              description: descVal.trim() || 'Opening Capital',
-              reference_no: 'OPENING'
-            },
-            isLocalFallback
-          );
-        }
-      };
-
-      await upsertOne(existingA, partnerA, openAmtA, openDescA);
-      await upsertOne(existingB, partnerB, openAmtB, openDescB);
-      await loadAllData();
-      setShowOpeningModal(false);
-      setStatusMsg('Opening Capital balances saved successfully.');
-      setTimeout(() => setStatusMsg(''), 4000);
-    } catch (err) {
-      alert('Failed to save opening capital: ' + (err.message || 'Error'));
-    } finally {
-      setSavingOpening(false);
-    }
-  };
-
-  // Open Settings Modal
-  const openSettingsModal = () => {
-    setCfgPartnerA(partnerA);
-    setCfgPartnerB(partnerB);
-    setCfgRatioA(String(Number(settings.partner_a_ratio).toFixed(2)));
-    setCfgRatioB(String(Number(settings.partner_b_ratio).toFixed(2)));
-    setCfgNewPin('');
-    setShowSettingsModal(true);
-  };
-
-  const handleSaveSettings = async (e) => {
-    e.preventDefault();
-    const rA = Number(cfgRatioA);
-    const rB = Number(cfgRatioB);
-    if (Math.abs((rA + rB) - 100) > 0.25) {
-      alert('Capital share percentages must add up to 100% (e.g. 66.67 + 33.33 or 50 + 50).');
-      return;
-    }
-    if (cfgNewPin && (cfgNewPin.trim().length < 4 || cfgNewPin.trim().length > 6)) {
+    const clean = newPinValue.trim();
+    if (clean.length < 4 || clean.length > 6) {
       alert('PIN must be 4 to 6 digits.');
       return;
     }
     try {
-      setSavingSettings(true);
-      await updatePartnerCapitalSettings(
-        {
-          id: settings.id,
-          pin_code: cfgNewPin.trim() || settings.pin_code || '1234',
-          partner_a_name: cfgPartnerA.trim().toUpperCase(),
-          partner_b_name: cfgPartnerB.trim().toUpperCase(),
-          partner_a_ratio: rA,
-          partner_b_ratio: rB
-        },
+      setSavingPin(true);
+      const updated = await updatePartnerCapitalSettings(
+        { ...settings, pin_code: clean },
         isLocalFallback
       );
-      await loadAllData();
-      setShowSettingsModal(false);
-      setStatusMsg('Capital ratio & security settings updated.');
-      setTimeout(() => setStatusMsg(''), 4000);
+      setSettings(updated);
+      setShowPinModal(false);
+      setNewPinValue('');
+      setStatusMsg('Security PIN updated successfully.');
+      setTimeout(() => setStatusMsg(''), 3500);
     } catch (err) {
-      alert('Failed to update settings: ' + (err.message || 'Error'));
+      alert('Failed to update PIN: ' + (err.message || 'Error'));
     } finally {
-      setSavingSettings(false);
+      setSavingPin(false);
     }
   };
 
-  // Export Capital Statement to Excel
+  // Excel Export (Clean Passbook)
   const exportToExcel = () => {
     const wsData = [
       ['DKPT EXPORTS PVT LTD'],
-      ['Partner Capital & Investment Equalization Statement (Confidential)'],
+      [`Partner Capital Account Statement - ${selectedPartner}`],
       [`Generated On: ${new Date().toLocaleDateString('en-IN')} ${new Date().toLocaleTimeString('en-IN')}`],
       [],
-      ['PARTNER CAPITAL SUMMARY', 'Share Ratio (%)', 'Actual Net Capital (₹)', 'Required Share (₹)', 'Surplus / (Shortfall) (₹)'],
-      [partnerA, `${(shareA * 100).toFixed(2)}%`, summary.netA, Math.round(summary.reqA), Math.round(summary.diffA)],
-      [partnerB, `${(shareB * 100).toFixed(2)}%`, summary.netB, Math.round(summary.reqB), Math.round(summary.diffB)],
-      ['TOTAL FIRM CAPITAL POOL', '100.00%', summary.totalPool, summary.totalPool, 0],
+      ['Total Investment Share Due (₹)', summary.totalDue],
+      ['Total Adjusted via P&L & Payments (₹)', summary.totalAdjusted],
+      ['Net Balance Still Receivable (₹)', summary.remainingBalance],
       [],
-      ['EQUALIZATION GUIDANCE'],
-      ['Direct Inter-Partner Equalization / Withdrawal Needed', Math.round(summary.settlementTransferNeeded)],
-      [`Additional Capital Required from ${summary.underPartner} (If ${summary.overPartner} Does Not Withdraw)`, Math.round(summary.zeroWithdrawalInfuseNeeded)],
-      [],
-      ['CHRONOLOGICAL CAPITAL LEDGER'],
-      ['Date', 'Partner', 'Category', 'Description', 'Ref / Bill No', 'Capital In (+ ₹)', 'Withdrawal (- ₹)', 'Partner Running Net (₹)']
+      ['Date', 'Category', 'Particulars / Period', 'Ref', 'Receivable (+ ₹)', 'Adjusted / Paid (- ₹)', 'Remaining Balance (₹)']
     ];
 
-    enrichedEntries.forEach((row) => {
+    passbookRows.forEach((row) => {
       wsData.push([
         formatDate(row.entry_date),
-        row.partner_name,
         ENTRY_TYPE_META[row.entry_type]?.short || row.entry_type,
         row.description,
         row.reference_no || '-',
-        row.direction === 'credit' ? row.amount : 0,
-        row.direction === 'debit' ? row.amount : 0,
-        row.partnerRunning
+        row.isDue ? row.amount : 0,
+        !row.isDue ? row.amount : 0,
+        row.runningBalance
       ]);
     });
 
     wsData.push([]);
-    wsData.push([partnerA, partnerB, 'RAJIV PAL (Authorized Signatory - For DKPT EXPORTS PVT LTD)']);
+    wsData.push([`Partner: ${selectedPartner}`, '', '', 'Authorized Signatory: RAJIV PAL (For DKPT EXPORTS PVT LTD)']);
 
     const ws = XLSX.utils.aoa_to_sheet(wsData);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Partner Capital');
-    XLSX.writeFile(wb, `DKPT_EXPORTS_Partner_Capital_${new Date().toISOString().slice(0, 10)}.xlsx`);
+    const safePartner = selectedPartner.replace(/\s+/g, '_');
+    XLSX.writeFile(wb, `DKPT_EXPORTS_${safePartner}_Capital_Statement.xlsx`);
   };
 
   const handlePrintOrPDF = () => {
     const orig = document.title;
-    document.title = `DKPT_EXPORTS_Partner_Capital_Statement_${new Date().toISOString().slice(0, 10)}`;
+    const safePartner = selectedPartner.replace(/\s+/g, '_');
+    document.title = `DKPT_EXPORTS_${safePartner}_Capital_Statement`;
     window.print();
     setTimeout(() => { document.title = orig; }, 1500);
   };
@@ -640,7 +481,7 @@ const PartnerCapital = () => {
   if (!isUnlocked) {
     return (
       <div style={{ minHeight: '78vh', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1.5rem' }}>
-        <div className="glass-card" style={{ width: '100%', maxWidth: '420px', padding: '2rem', background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '1rem', boxShadow: '0 20px 25px -5px rgba(15, 23, 42, 0.1)', textAlign: 'center' }}>
+        <div className="glass-card" style={{ width: '100%', maxWidth: '410px', padding: '2rem', background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '1rem', boxShadow: '0 20px 25px -5px rgba(15, 23, 42, 0.1)', textAlign: 'center' }}>
           <div style={{ width: '56px', height: '56px', borderRadius: '16px', background: 'linear-gradient(135deg, #1e3a8a 0%, #3b82f6 100%)', color: '#ffffff', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 1rem auto' }}>
             <Lock size={28} />
           </div>
@@ -648,7 +489,7 @@ const PartnerCapital = () => {
             Partner Capital Account
           </h1>
           <p style={{ fontSize: '0.82rem', color: '#64748b', margin: '0 0 1.25rem 0' }}>
-            <strong>DKPT EXPORTS PVT LTD</strong> — Restricted Owner & MD Equity Ledger. Enter your security PIN to view or modify capital investments.
+            <strong>DKPT EXPORTS PVT LTD</strong> — Restricted Owner & MD Statement. Enter PIN to view Capital Passbook.
           </p>
 
           <form onSubmit={handleUnlock}>
@@ -680,7 +521,6 @@ const PartnerCapital = () => {
                 type="button"
                 onClick={() => setShowPinText(!showPinText)}
                 style={{ position: 'absolute', right: '0.75rem', top: '50%', transform: 'translateY(-50%)', background: 'transparent', border: 'none', cursor: 'pointer', color: '#64748b' }}
-                title={showPinText ? 'Hide PIN' : 'Show PIN'}
               >
                 {showPinText ? <EyeOff size={18} /> : <Eye size={18} />}
               </button>
@@ -698,12 +538,12 @@ const PartnerCapital = () => {
               disabled={loading}
               style={{ width: '100%', padding: '0.65rem', fontSize: '0.95rem', fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.45rem' }}
             >
-              <Unlock size={17} /> {loading ? 'Verifying...' : 'Unlock Capital Ledger'}
+              <Unlock size={17} /> {loading ? 'Verifying...' : 'Unlock Sheet'}
             </button>
           </form>
 
           <p style={{ fontSize: '0.74rem', color: '#94a3b8', marginTop: '1rem', marginBottom: 0 }}>
-            Default initial PIN is <strong>1234</strong>. Changeable anytime in Capital Settings after unlocking.
+            Default initial PIN: <strong>1234</strong>
           </p>
         </div>
       </div>
@@ -711,22 +551,22 @@ const PartnerCapital = () => {
   }
 
   return (
-    <div className="partner-sheet-container" style={{ maxWidth: '1280px', margin: '0 auto', paddingBottom: '3rem' }}>
+    <div className="partner-sheet-container" style={{ maxWidth: '1200px', margin: '0 auto', paddingBottom: '3rem' }}>
       {/* Print Letterhead */}
       <div className="print-only" style={{ marginBottom: '0.9rem', borderBottom: '2px solid #0f172a', paddingBottom: '0.45rem' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
           <div>
             <h1 style={{ fontSize: '1.35rem', fontWeight: 900, color: '#0f172a', margin: 0 }}>DKPT EXPORTS PVT LTD</h1>
             <h2 style={{ fontSize: '0.95rem', fontWeight: 700, color: '#334155', margin: '0.15rem 0 0 0', textTransform: 'uppercase' }}>
-              Partner Capital Account & Investment Equalization Statement
+              Partner Capital Account Statement
             </h2>
-            <p style={{ fontSize: '0.8rem', color: '#475569', margin: '0.2rem 0 0 0' }}>
-              Capital Ratio: <strong>{partnerA} ({(shareA * 100).toFixed(2)}%)</strong> : <strong>{partnerB} ({(shareB * 100).toFixed(2)}%)</strong>
+            <p style={{ fontSize: '0.82rem', color: '#475569', margin: '0.2rem 0 0 0' }}>
+              Partner Name: <strong>{selectedPartner}</strong>
             </p>
           </div>
           <div style={{ textAlign: 'right', fontSize: '0.76rem', color: '#64748b' }}>
             <p style={{ margin: 0 }}><strong>Date:</strong> {new Date().toLocaleDateString('en-IN')}</p>
-            <p style={{ margin: '0.12rem 0 0 0' }}><strong>Classification:</strong> Confidential / Partners Only</p>
+            <p style={{ margin: '0.12rem 0 0 0' }}><strong>Status:</strong> Confidential Statement</p>
           </div>
         </div>
       </div>
@@ -740,36 +580,48 @@ const PartnerCapital = () => {
             </div>
             <div>
               <h1 style={{ fontSize: '1.2rem', fontWeight: 800, color: '#0f172a', margin: 0 }}>
-                Partner Capital & Investment Equalization Ledger
+                Partner Capital Passbook
               </h1>
               <p style={{ fontSize: '0.78rem', color: '#64748b', margin: '0.12rem 0 0 0' }}>
-                DKPT EXPORTS PVT LTD — Machinery capital, opening balances & gradual profit recovery tracking
+                DKPT EXPORTS PVT LTD — Capital investment receivable, P&L share adjustments & balance due
               </p>
             </div>
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', background: '#f8fafc', padding: '0.3rem 0.65rem', borderRadius: '0.45rem', border: '1px solid #cbd5e1' }}>
+              <User size={15} style={{ color: '#2563eb' }} />
+              <select
+                value={selectedPartner}
+                onChange={(e) => setSelectedPartner(e.target.value)}
+                style={{ border: 'none', background: 'transparent', fontWeight: 700, fontSize: '0.85rem', color: '#1e3a8a', cursor: 'pointer', outline: 'none' }}
+              >
+                <option value="KARAMBIR GAHALYAN">KARAMBIR GAHALYAN</option>
+                <option value="ANIL MALIK">ANIL MALIK</option>
+              </select>
+            </div>
+
             <button
               type="button"
               className="btn btn-secondary"
-              onClick={openOpeningSetupModal}
+              onClick={handleOpenOpeningModal}
               style={{ fontSize: '0.78rem', padding: '0.38rem 0.7rem', display: 'flex', alignItems: 'center', gap: '0.3rem', color: '#1e40af', fontWeight: 700 }}
             >
-              <Landmark size={14} /> Set Opening Capital
+              <Landmark size={14} /> Set Opening Balance
             </button>
             <button
               type="button"
               className="btn btn-primary"
-              onClick={() => openAddModal('machinery_asset', partnerA)}
+              onClick={openAddEntryModal}
               style={{ fontSize: '0.78rem', padding: '0.38rem 0.75rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}
             >
-              <Plus size={14} /> Add Capital / Recovery
+              <Plus size={14} /> Add Entry
             </button>
             <button
               type="button"
               className="btn btn-secondary"
               onClick={exportToExcel}
-              style={{ fontSize: '0.78rem', padding: '0.38rem 0.65rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}
+              style={{ fontSize: '0.78rem', padding: '0.38rem 0.6rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}
             >
               <Download size={14} style={{ color: '#16a34a' }} /> Excel
             </button>
@@ -777,7 +629,7 @@ const PartnerCapital = () => {
               type="button"
               className="btn btn-secondary"
               onClick={handlePrintOrPDF}
-              style={{ fontSize: '0.78rem', padding: '0.38rem 0.65rem', display: 'flex', alignItems: 'center', gap: '0.3rem', color: '#dc2626', borderColor: '#fca5a5' }}
+              style={{ fontSize: '0.78rem', padding: '0.38rem 0.6rem', display: 'flex', alignItems: 'center', gap: '0.3rem', color: '#dc2626', borderColor: '#fca5a5' }}
             >
               <FileText size={14} style={{ color: '#dc2626' }} /> PDF
             </button>
@@ -785,24 +637,24 @@ const PartnerCapital = () => {
               type="button"
               className="btn btn-secondary"
               onClick={handlePrintOrPDF}
-              style={{ fontSize: '0.78rem', padding: '0.38rem 0.65rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}
+              style={{ fontSize: '0.78rem', padding: '0.38rem 0.6rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}
             >
               <Printer size={14} /> Print
             </button>
             <button
               type="button"
               className="btn btn-secondary"
-              onClick={openSettingsModal}
-              style={{ fontSize: '0.78rem', padding: '0.38rem 0.65rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}
-              title="Configure Capital Share % & Change PIN"
+              onClick={() => { setNewPinValue(''); setShowPinModal(true); }}
+              style={{ fontSize: '0.78rem', padding: '0.38rem 0.6rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}
+              title="Change Security PIN"
             >
-              <Settings size={14} /> Ratio & PIN
+              <KeyRound size={14} /> PIN
             </button>
             <button
               type="button"
               className="btn btn-secondary"
-              onClick={loadAllData}
-              style={{ fontSize: '0.78rem', padding: '0.38rem 0.6rem' }}
+              onClick={() => loadEntriesForPartner(selectedPartner)}
+              style={{ fontSize: '0.78rem', padding: '0.38rem 0.55rem' }}
               title="Refresh"
             >
               <RotateCcw size={14} className={loading ? 'animate-spin' : ''} />
@@ -811,7 +663,7 @@ const PartnerCapital = () => {
               type="button"
               className="btn btn-secondary"
               onClick={handleLockSheet}
-              style={{ fontSize: '0.78rem', padding: '0.38rem 0.65rem', display: 'flex', alignItems: 'center', gap: '0.3rem', color: '#dc2626', borderColor: '#fecaca', background: '#fef2f2' }}
+              style={{ fontSize: '0.78rem', padding: '0.38rem 0.6rem', display: 'flex', alignItems: 'center', gap: '0.3rem', color: '#dc2626', borderColor: '#fecaca', background: '#fef2f2' }}
             >
               <Lock size={14} /> Lock
             </button>
@@ -819,13 +671,13 @@ const PartnerCapital = () => {
         </div>
       </div>
 
-      {/* Setup / Status Alerts */}
+      {/* Setup / Sync / Status Alerts */}
       {isLocalFallback && (
-        <div className="no-print" style={{ padding: '0.75rem 1rem', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '0.5rem', marginBottom: '1rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', fontSize: '0.82rem', color: '#92400e' }}>
+        <div className="no-print" style={{ padding: '0.7rem 1rem', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '0.5rem', marginBottom: '1rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', fontSize: '0.82rem', color: '#92400e' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
             <AlertCircle size={17} style={{ flexShrink: 0, color: '#d97706' }} />
             <span>
-              <strong>Local Trial Preview Mode:</strong> Data is currently stored in your browser. Run the 1-time SQL script in Supabase Dashboard SQL Editor to enable permanent Cloud Sync across devices.
+              <strong>Local Preview Mode:</strong> Data is saved in browser storage. Run 1-time SQL in Supabase Dashboard to enable permanent Cloud Sync.
             </span>
           </div>
           <button
@@ -840,15 +692,15 @@ const PartnerCapital = () => {
       )}
 
       {hasUnsyncedLocalEntries && (
-        <div className="no-print" style={{ padding: '0.75rem 1rem', background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: '0.5rem', marginBottom: '1rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', fontSize: '0.82rem', color: '#1e40af' }}>
-          <span>Supabase tables detected! You have local trial entries ready to upload to the Cloud database.</span>
+        <div className="no-print" style={{ padding: '0.7rem 1rem', background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: '0.5rem', marginBottom: '1rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', fontSize: '0.82rem', color: '#1e40af' }}>
+          <span>Cloud tables ready! Upload local preview entries to Supabase Cloud?</span>
           <button
             type="button"
             className="btn btn-primary"
             onClick={handleSyncLocalToCloud}
-            style={{ fontSize: '0.76rem', padding: '0.32rem 0.7rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}
+            style={{ fontSize: '0.76rem', padding: '0.3rem 0.7rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}
           >
-            <CloudUpload size={14} /> Sync Local Entries to Supabase
+            <CloudUpload size={14} /> Sync to Cloud
           </button>
         </div>
       )}
@@ -860,259 +712,133 @@ const PartnerCapital = () => {
       )}
 
       {/* ========================================================================= */}
-      {/* SECTION 1: EXECUTIVE CAPITAL & EQUALIZATION CARDS                         */}
+      {/* 3 SIMPLE SUMMARY CARDS (2-SECOND MD CLARITY)                              */}
       {/* ========================================================================= */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '1rem', marginBottom: '1.25rem' }}>
-        {/* Card 1: Total Capital Pool */}
-        <div className="glass-card" style={{ padding: '1.1rem', background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '0.75rem' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-            <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#64748b', textTransform: 'uppercase' }}>Total Firm Net Capital Pool</span>
-            <Landmark size={18} style={{ color: '#1e40af' }} />
+        {/* Card 1 */}
+        <div className="glass-card" style={{ padding: '1.15rem', background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '0.75rem' }}>
+          <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#64748b', textTransform: 'uppercase' }}>
+            1. Total Investment Share Due
+          </span>
+          <div style={{ fontSize: '1.65rem', fontWeight: 900, color: '#1e3a8a', marginTop: '0.35rem' }}>
+            ₹ {summary.totalDue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
           </div>
-          <div style={{ fontSize: '1.55rem', fontWeight: 900, color: '#0f172a', marginTop: '0.35rem' }}>
-            ₹ {summary.totalPool.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
-          </div>
-          <div style={{ fontSize: '0.74rem', color: '#64748b', marginTop: '0.25rem' }}>
-            Machinery / Assets: ₹ {summary.machineryTotal.toLocaleString('en-IN')} | Recoveries: ₹ {summary.recoveryTotal.toLocaleString('en-IN')}
-          </div>
+          <p style={{ fontSize: '0.75rem', color: '#64748b', margin: '0.2rem 0 0 0' }}>
+            Opening capital + any new capital / loss added
+          </p>
         </div>
 
-        {/* Card 2: Partner A Capital Status */}
-        <div className="glass-card" style={{ padding: '1.1rem', background: summary.diffA >= -1 ? '#f0fdf4' : '#fff1f2', border: `1px solid ${summary.diffA >= -1 ? '#bbf7d0' : '#fecdd3'}`, borderRadius: '0.75rem' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ fontSize: '0.78rem', fontWeight: 800, color: '#0f172a' }}>{partnerA}</span>
-            <span style={{ fontSize: '0.72rem', fontWeight: 700, background: '#ffffff', padding: '0.15rem 0.45rem', borderRadius: '1rem', border: '1px solid #cbd5e1' }}>
-              Share: {(shareA * 100).toFixed(2)}%
-            </span>
+        {/* Card 2 */}
+        <div className="glass-card" style={{ padding: '1.15rem', background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '0.75rem' }}>
+          <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#15803d', textTransform: 'uppercase' }}>
+            2. Total Adjusted (P&L Profit + Cash)
+          </span>
+          <div style={{ fontSize: '1.65rem', fontWeight: 900, color: '#15803d', marginTop: '0.35rem' }}>
+            ₹ {summary.totalAdjusted.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
           </div>
-          <div style={{ fontSize: '1.45rem', fontWeight: 800, color: '#0f172a', marginTop: '0.35rem' }}>
-            ₹ {summary.netA.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
-          </div>
-          <div style={{ fontSize: '0.74rem', color: '#475569', marginTop: '0.2rem' }}>
-            Required Share ({(shareA * 100).toFixed(1)}% of Pool): ₹ {Math.round(summary.reqA).toLocaleString('en-IN')}
-          </div>
-          <div style={{ fontSize: '0.78rem', fontWeight: 800, marginTop: '0.3rem', color: Math.abs(summary.diffA) < 1 ? '#15803d' : (summary.diffA > 0 ? '#15803d' : '#be123c') }}>
-            {Math.abs(summary.diffA) < 1
-              ? 'Balanced (Exact Share)'
-              : (summary.diffA > 0
-                  ? `Surplus (Over-Invested): + ₹ ${Math.round(summary.diffA).toLocaleString('en-IN')}`
-                  : `Shortfall (Capital Due): - ₹ ${Math.round(Math.abs(summary.diffA)).toLocaleString('en-IN')}`)}
-          </div>
+          <p style={{ fontSize: '0.75rem', color: '#166534', margin: '0.2rem 0 0 0' }}>
+            Recovered via monthly Profit & Loss / direct payments
+          </p>
         </div>
 
-        {/* Card 3: Partner B Capital Status */}
-        <div className="glass-card" style={{ padding: '1.1rem', background: summary.diffB >= -1 ? '#f0fdf4' : '#fff1f2', border: `1px solid ${summary.diffB >= -1 ? '#bbf7d0' : '#fecdd3'}`, borderRadius: '0.75rem' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ fontSize: '0.78rem', fontWeight: 800, color: '#0f172a' }}>{partnerB}</span>
-            <span style={{ fontSize: '0.72rem', fontWeight: 700, background: '#ffffff', padding: '0.15rem 0.45rem', borderRadius: '1rem', border: '1px solid #cbd5e1' }}>
-              Share: {(shareB * 100).toFixed(2)}%
-            </span>
+        {/* Card 3 */}
+        <div
+          className="glass-card"
+          style={{
+            padding: '1.15rem',
+            background: summary.remainingBalance > 0 ? '#fff1f2' : '#f0fdf4',
+            border: `2px solid ${summary.remainingBalance > 0 ? '#f43f5e' : '#22c55e'}`,
+            borderRadius: '0.75rem'
+          }}
+        >
+          <span style={{ fontSize: '0.75rem', fontWeight: 800, color: summary.remainingBalance > 0 ? '#e11d48' : '#15803d', textTransform: 'uppercase' }}>
+            {summary.remainingBalance > 0
+              ? '3. Balance Still Receivable (Due)'
+              : (summary.remainingBalance === 0 ? '3. Fully Settled (Nil Balance)' : '3. Excess Recovered / Credit')}
+          </span>
+          <div style={{ fontSize: '1.65rem', fontWeight: 900, color: summary.remainingBalance > 0 ? '#e11d48' : '#15803d', marginTop: '0.35rem' }}>
+            ₹ {Math.abs(summary.remainingBalance).toLocaleString('en-IN', { maximumFractionDigits: 2 })}
           </div>
-          <div style={{ fontSize: '1.45rem', fontWeight: 800, color: '#0f172a', marginTop: '0.35rem' }}>
-            ₹ {summary.netB.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
-          </div>
-          <div style={{ fontSize: '0.74rem', color: '#475569', marginTop: '0.2rem' }}>
-            Required Share ({(shareB * 100).toFixed(1)}% of Pool): ₹ {Math.round(summary.reqB).toLocaleString('en-IN')}
-          </div>
-          <div style={{ fontSize: '0.78rem', fontWeight: 800, marginTop: '0.3rem', color: Math.abs(summary.diffB) < 1 ? '#15803d' : (summary.diffB > 0 ? '#15803d' : '#be123c') }}>
-            {Math.abs(summary.diffB) < 1
-              ? 'Balanced (Exact Share)'
-              : (summary.diffB > 0
-                  ? `Surplus (Over-Invested): + ₹ ${Math.round(summary.diffB).toLocaleString('en-IN')}`
-                  : `Shortfall (Capital Due): - ₹ ${Math.round(Math.abs(summary.diffB)).toLocaleString('en-IN')}`)}
+          <div style={{ marginTop: '0.45rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.72rem', fontWeight: 700, color: '#475569', marginBottom: '0.2rem' }}>
+              <span>Recovery Progress</span>
+              <span>{summary.progressPct.toFixed(1)}% Recovered</span>
+            </div>
+            <div style={{ width: '100%', height: '7px', background: '#e2e8f0', borderRadius: '1rem', overflow: 'hidden' }}>
+              <div style={{ width: `${summary.progressPct}%`, height: '100%', background: summary.remainingBalance <= 0 ? '#16a34a' : '#2563eb' }} />
+            </div>
           </div>
         </div>
       </div>
 
       {/* ========================================================================= */}
-      {/* SECTION 2: CAPITAL EQUALIZATION ROADMAP (DUAL ACCOUNTING CLARITY)         */}
-      {/* ========================================================================= */}
-      <div className="glass-card" style={{ marginBottom: '1.25rem', padding: '1.15rem 1.25rem', background: 'linear-gradient(to right, #f8fafc, #eff6ff)', border: '1px solid #bfdbfe', borderRadius: '0.75rem' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', marginBottom: '0.75rem' }}>
-          <div>
-            <h2 style={{ fontSize: '1rem', fontWeight: 800, color: '#1e3a8a', margin: 0, display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
-              <TrendingUp size={18} /> Capital Equalization Tracker
-            </h2>
-            <p style={{ fontSize: '0.78rem', color: '#475569', margin: '0.15rem 0 0 0' }}>
-              {summary.totalPool === 0
-                ? 'Set Opening Capital or add your first Machinery / Cash investment to begin tracking.'
-                : (summary.settlementTransferNeeded < 1
-                    ? 'Both partners are 100% aligned with their agreed capital share ratio.'
-                    : `${summary.underPartner} is currently under-invested relative to ${summary.overPartner}. Track gradual recovery below:`)}
-            </p>
-          </div>
-
-          {summary.settlementTransferNeeded >= 1 && (
-            <div className="no-print" style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => openAddModal('profit_retained', summary.underPartner)}
-                style={{ fontSize: '0.76rem', padding: '0.35rem 0.7rem', background: '#7c3aed', borderColor: '#7c3aed', display: 'flex', alignItems: 'center', gap: '0.3rem' }}
-              >
-                <Plus size={13} /> Record Profit / Gradual Recovery ({summary.underPartner.split(' ')[0]})
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={() => openAddModal('equalization_transfer', summary.underPartner)}
-                style={{ fontSize: '0.76rem', padding: '0.35rem 0.7rem', color: '#b45309', borderColor: '#fcd34d', display: 'flex', alignItems: 'center', gap: '0.3rem' }}
-              >
-                <ArrowRightLeft size={13} /> Direct Transfer to {summary.overPartner.split(' ')[0]}
-              </button>
-            </div>
-          )}
-        </div>
-
-        {/* Dual Metrics + Progress Bar */}
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '0.85rem', marginBottom: '0.75rem' }}>
-          <div style={{ background: '#ffffff', padding: '0.75rem 1rem', borderRadius: '0.5rem', border: '1px solid #dbeafe' }}>
-            <div style={{ fontSize: '0.72rem', fontWeight: 700, color: '#64748b', textTransform: 'uppercase' }}>
-              Option A — Additional Capital Needed in Company
-            </div>
-            <div style={{ fontSize: '1.2rem', fontWeight: 800, color: '#1e40af', marginTop: '0.2rem' }}>
-              ₹ {Math.round(summary.zeroWithdrawalInfuseNeeded).toLocaleString('en-IN')}
-            </div>
-            <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '0.15rem' }}>
-              More {summary.underPartner.split(' ')[0]} must invest/earn into firm if {summary.overPartner.split(' ')[0]} keeps full capital in
-            </div>
-          </div>
-
-          <div style={{ background: '#ffffff', padding: '0.75rem 1rem', borderRadius: '0.5rem', border: '1px solid #dbeafe' }}>
-            <div style={{ fontSize: '0.72rem', fontWeight: 700, color: '#64748b', textTransform: 'uppercase' }}>
-              Option B — Direct Equalization / Withdrawal Difference
-            </div>
-            <div style={{ fontSize: '1.2rem', fontWeight: 800, color: '#b45309', marginTop: '0.2rem' }}>
-              ₹ {Math.round(summary.settlementTransferNeeded).toLocaleString('en-IN')}
-            </div>
-            <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '0.15rem' }}>
-              Direct inter-partner settlement from {summary.underPartner.split(' ')[0]} to {summary.overPartner.split(' ')[0]} on current pool
-            </div>
-          </div>
-        </div>
-
-        {/* Progress Bar */}
-        <div>
-          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.75rem', fontWeight: 700, color: '#1e3a8a', marginBottom: '0.25rem' }}>
-            <span>Capital Share Alignment Progress ({summary.underPartner})</span>
-            <span>{summary.alignmentPercent.toFixed(1)}% Funded</span>
-          </div>
-          <div style={{ width: '100%', height: '10px', background: '#dbeafe', borderRadius: '1rem', overflow: 'hidden' }}>
-            <div
-              style={{
-                width: `${summary.alignmentPercent}%`,
-                height: '100%',
-                background: summary.alignmentPercent >= 99.9 ? '#16a34a' : 'linear-gradient(90deg, #2563eb, #7c3aed)',
-                transition: 'width 0.35s ease'
-              }}
-            />
-          </div>
-        </div>
-      </div>
-
-      {/* ========================================================================= */}
-      {/* SECTION 3: CHRONOLOGICAL PARTNER CAPITAL LEDGER                           */}
+      {/* SIMPLE PASSBOOK TABLE                                                     */}
       {/* ========================================================================= */}
       <div className="glass-card" style={{ padding: '1.15rem', background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '0.75rem' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', marginBottom: '0.85rem' }}>
-          <div className="no-print" style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
-            {[
-              { id: 'all', label: `All Entries (${entries.length})` },
-              { id: 'partner_a', label: partnerA },
-              { id: 'partner_b', label: partnerB },
-              { id: 'recovery', label: 'Recoveries & Transfers' }
-            ].map(tab => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setActiveTab(tab.id)}
-                style={{
-                  fontSize: '0.76rem',
-                  padding: '0.35rem 0.7rem',
-                  borderRadius: '0.4rem',
-                  border: activeTab === tab.id ? '1px solid #1e40af' : '1px solid #cbd5e1',
-                  background: activeTab === tab.id ? '#1e40af' : '#f8fafc',
-                  color: activeTab === tab.id ? '#ffffff' : '#334155',
-                  fontWeight: 700,
-                  cursor: 'pointer'
-                }}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
-
-          <div className="no-print" style={{ position: 'relative' }}>
-            <Search size={14} style={{ position: 'absolute', left: '0.6rem', top: '50%', transform: 'translateY(-50%)', color: '#94a3b8' }} />
-            <input
-              type="text"
-              placeholder="Search description, ref..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              style={{ padding: '0.32rem 0.65rem 0.32rem 1.8rem', fontSize: '0.8rem', border: '1px solid #cbd5e1', borderRadius: '0.35rem', outline: 'none', width: '200px' }}
-            />
-          </div>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem', flexWrap: 'wrap', gap: '0.5rem' }}>
+          <h2 style={{ fontSize: '1rem', fontWeight: 800, color: '#0f172a', margin: 0 }}>
+            {selectedPartner} — Capital Account Passbook
+          </h2>
+          <span className="no-print" style={{ fontSize: '0.76rem', color: '#64748b' }}>
+            Tip: Monthly Profit & Loss share can be posted directly from the <strong>Profit & Loss</strong> page.
+          </span>
         </div>
 
         <div className="table-container" style={{ border: '1px solid #e2e8f0', borderRadius: '0.4rem' }}>
           <table style={{ width: '100%', borderCollapse: 'collapse' }}>
             <thead>
               <tr style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0' }}>
-                <th style={{ padding: '0.5rem 0.7rem', fontSize: '0.78rem', width: '11%' }}>Date</th>
-                <th style={{ padding: '0.5rem 0.7rem', fontSize: '0.78rem', width: '15%' }}>Partner</th>
-                <th style={{ padding: '0.5rem 0.7rem', fontSize: '0.78rem', width: '14%' }}>Category</th>
-                <th style={{ padding: '0.5rem 0.7rem', fontSize: '0.78rem', width: '25%' }}>Description / Ref</th>
-                <th style={{ padding: '0.5rem 0.7rem', fontSize: '0.78rem', textAlign: 'right', width: '11%', color: '#15803d' }}>Capital In (+ ₹)</th>
-                <th style={{ padding: '0.5rem 0.7rem', fontSize: '0.78rem', textAlign: 'right', width: '11%', color: '#b91c1c' }}>Withdrawn (- ₹)</th>
-                <th style={{ padding: '0.5rem 0.7rem', fontSize: '0.78rem', textAlign: 'right', width: '13%', color: '#1e3a8a' }}>Partner Net (₹)</th>
-                <th style={{ padding: '0.5rem 0.7rem', fontSize: '0.78rem', textAlign: 'center', width: '8%' }} className="no-print">Actions</th>
+                <th style={{ padding: '0.5rem 0.75rem', fontSize: '0.8rem', width: '12%' }}>Date</th>
+                <th style={{ padding: '0.5rem 0.75rem', fontSize: '0.8rem', width: '15%' }}>Category</th>
+                <th style={{ padding: '0.5rem 0.75rem', fontSize: '0.8rem', width: '33%' }}>Particulars / Period</th>
+                <th style={{ padding: '0.5rem 0.75rem', fontSize: '0.8rem', textAlign: 'right', width: '13%', color: '#b91c1c' }}>Receivable (+ ₹)</th>
+                <th style={{ padding: '0.5rem 0.75rem', fontSize: '0.8rem', textAlign: 'right', width: '13%', color: '#15803d' }}>Adjusted (- ₹)</th>
+                <th style={{ padding: '0.5rem 0.75rem', fontSize: '0.8rem', textAlign: 'right', width: '14%', color: '#1e3a8a' }}>Balance Due (₹)</th>
+                <th style={{ padding: '0.5rem 0.75rem', fontSize: '0.8rem', textAlign: 'center', width: '8%' }} className="no-print">Action</th>
               </tr>
             </thead>
             <tbody>
-              {filteredEntries.length === 0 ? (
+              {passbookRows.length === 0 ? (
                 <tr>
-                  <td colSpan="8" style={{ textAlign: 'center', padding: '2rem', color: '#94a3b8', fontSize: '0.85rem' }}>
-                    No capital ledger entries found. Click <strong>"Set Opening Capital"</strong> or <strong>"Add Capital / Recovery"</strong> above to start.
+                  <td colSpan="7" style={{ textAlign: 'center', padding: '2.25rem', color: '#94a3b8', fontSize: '0.86rem' }}>
+                    No entries yet for <strong>{selectedPartner}</strong>. Click <strong>"Set Opening Balance"</strong> above to enter initial investment due.
                   </td>
                 </tr>
               ) : (
-                filteredEntries.map((row) => {
+                passbookRows.map((row) => {
                   const meta = ENTRY_TYPE_META[row.entry_type] || { short: row.entry_type, color: '#334155', bg: '#f1f5f9' };
                   return (
                     <tr key={row.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
-                      <td style={{ padding: '0.48rem 0.7rem', fontSize: '0.8rem', fontWeight: 600, color: '#334155' }}>
+                      <td style={{ padding: '0.5rem 0.75rem', fontSize: '0.82rem', fontWeight: 600, color: '#334155' }}>
                         {formatDate(row.entry_date)}
                       </td>
-                      <td style={{ padding: '0.48rem 0.7rem', fontSize: '0.8rem', fontWeight: 700, color: '#0f172a' }}>
-                        {row.partner_name}
-                      </td>
-                      <td style={{ padding: '0.48rem 0.7rem', fontSize: '0.74rem' }}>
-                        <span style={{ display: 'inline-block', padding: '0.15rem 0.45rem', borderRadius: '0.35rem', background: meta.bg, color: meta.color, fontWeight: 700 }}>
+                      <td style={{ padding: '0.5rem 0.75rem', fontSize: '0.75rem' }}>
+                        <span style={{ display: 'inline-block', padding: '0.16rem 0.5rem', borderRadius: '0.35rem', background: meta.bg, color: meta.color, fontWeight: 700 }}>
                           {meta.short}
                         </span>
                       </td>
-                      <td style={{ padding: '0.48rem 0.7rem', fontSize: '0.82rem', color: '#1e293b' }}>
+                      <td style={{ padding: '0.5rem 0.75rem', fontSize: '0.84rem', color: '#0f172a' }}>
                         <div>{row.description}</div>
                         {row.reference_no && (
                           <div style={{ fontSize: '0.7rem', color: '#64748b' }}>Ref: {row.reference_no}</div>
                         )}
                       </td>
-                      <td style={{ padding: '0.48rem 0.7rem', textAlign: 'right', fontWeight: 700, color: '#15803d', fontSize: '0.84rem' }}>
-                        {row.direction === 'credit' ? `₹ ${row.amount.toLocaleString('en-IN')}` : '-'}
+                      <td style={{ padding: '0.5rem 0.75rem', textAlign: 'right', fontWeight: 700, color: '#b91c1c', fontSize: '0.85rem' }}>
+                        {row.isDue ? `₹ ${row.amount.toLocaleString('en-IN', { maximumFractionDigits: 2 })}` : '-'}
                       </td>
-                      <td style={{ padding: '0.48rem 0.7rem', textAlign: 'right', fontWeight: 700, color: '#b91c1c', fontSize: '0.84rem' }}>
-                        {row.direction === 'debit' ? `₹ ${row.amount.toLocaleString('en-IN')}` : '-'}
+                      <td style={{ padding: '0.5rem 0.75rem', textAlign: 'right', fontWeight: 700, color: '#15803d', fontSize: '0.85rem' }}>
+                        {!row.isDue ? `₹ ${row.amount.toLocaleString('en-IN', { maximumFractionDigits: 2 })}` : '-'}
                       </td>
-                      <td style={{ padding: '0.48rem 0.7rem', textAlign: 'right', fontWeight: 800, color: '#1e3a8a', fontSize: '0.84rem' }}>
-                        ₹ {row.partnerRunning.toLocaleString('en-IN')}
+                      <td style={{ padding: '0.5rem 0.75rem', textAlign: 'right', fontWeight: 800, color: '#1e3a8a', fontSize: '0.86rem' }}>
+                        ₹ {row.runningBalance.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
                       </td>
-                      <td style={{ padding: '0.48rem 0.5rem', textAlign: 'center' }} className="no-print">
+                      <td style={{ padding: '0.5rem 0.5rem', textAlign: 'center' }} className="no-print">
                         <div style={{ display: 'inline-flex', gap: '0.35rem' }}>
                           <button
                             type="button"
-                            onClick={() => openEditModal(row)}
+                            onClick={() => openEditEntryModal(row)}
                             style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: '#2563eb', padding: '0.15rem' }}
-                            title="Edit entry"
+                            title="Edit"
                           >
                             <Edit2 size={14} />
                           </button>
@@ -1120,7 +846,7 @@ const PartnerCapital = () => {
                             type="button"
                             onClick={() => handleDeleteEntry(row)}
                             style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: '#ef4444', padding: '0.15rem' }}
-                            title="Delete entry"
+                            title="Delete"
                           >
                             <Trash2 size={14} />
                           </button>
@@ -1133,17 +859,17 @@ const PartnerCapital = () => {
             </tbody>
             <tfoot>
               <tr style={{ background: '#f8fafc', fontWeight: 800, borderTop: '2px solid #cbd5e1' }}>
-                <td colSpan="4" style={{ padding: '0.55rem 0.7rem', fontSize: '0.84rem', color: '#0f172a' }}>
-                  Combined Pool Totals (Net Capital = ₹ {summary.totalPool.toLocaleString('en-IN')})
+                <td colSpan="3" style={{ padding: '0.6rem 0.75rem', fontSize: '0.86rem', color: '#0f172a' }}>
+                  Passbook Totals ({selectedPartner})
                 </td>
-                <td style={{ padding: '0.55rem 0.7rem', textAlign: 'right', color: '#15803d', fontSize: '0.88rem' }}>
-                  ₹ {(summary.totalInA + summary.totalInB).toLocaleString('en-IN')}
+                <td style={{ padding: '0.6rem 0.75rem', textAlign: 'right', color: '#b91c1c', fontSize: '0.9rem' }}>
+                  ₹ {summary.totalDue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
                 </td>
-                <td style={{ padding: '0.55rem 0.7rem', textAlign: 'right', color: '#b91c1c', fontSize: '0.88rem' }}>
-                  ₹ {(summary.totalOutA + summary.totalOutB).toLocaleString('en-IN')}
+                <td style={{ padding: '0.6rem 0.75rem', textAlign: 'right', color: '#15803d', fontSize: '0.9rem' }}>
+                  ₹ {summary.totalAdjusted.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
                 </td>
-                <td style={{ padding: '0.55rem 0.7rem', textAlign: 'right', color: '#1e3a8a', fontSize: '0.9rem' }}>
-                  ₹ {summary.totalPool.toLocaleString('en-IN')}
+                <td style={{ padding: '0.6rem 0.75rem', textAlign: 'right', color: '#1e3a8a', fontSize: '0.95rem' }}>
+                  ₹ {summary.remainingBalance.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
                 </td>
                 <td className="no-print"></td>
               </tr>
@@ -1152,35 +878,71 @@ const PartnerCapital = () => {
         </div>
       </div>
 
-      {/* Print Signatures Block */}
-      <div className="print-only print-signatures-block" style={{ marginTop: '1.5rem', paddingTop: '0.75rem', display: 'flex', justifyContent: 'space-between', padding: '0 1.5rem' }}>
-        <div style={{ textAlign: 'center', width: '200px' }}>
+      {/* Print Signatures */}
+      <div className="print-only print-signatures-block" style={{ marginTop: '1.5rem', paddingTop: '0.75rem', display: 'flex', justifyContent: 'space-between', padding: '0 2rem' }}>
+        <div style={{ textAlign: 'center', width: '240px' }}>
           <div style={{ borderBottom: '1.5px solid #0f172a', height: '36px', marginBottom: '0.35rem' }}></div>
-          <div style={{ fontSize: '0.82rem', fontWeight: 700 }}>{partnerA}</div>
-          <div style={{ fontSize: '0.72rem', color: '#475569' }}>Partner Signature</div>
+          <div style={{ fontSize: '0.85rem', fontWeight: 700 }}>{selectedPartner}</div>
+          <div style={{ fontSize: '0.75rem', color: '#475569' }}>Partner Signature</div>
         </div>
-        <div style={{ textAlign: 'center', width: '200px' }}>
+        <div style={{ textAlign: 'center', width: '240px' }}>
           <div style={{ borderBottom: '1.5px solid #0f172a', height: '36px', marginBottom: '0.35rem' }}></div>
-          <div style={{ fontSize: '0.82rem', fontWeight: 700 }}>{partnerB}</div>
-          <div style={{ fontSize: '0.72rem', color: '#475569' }}>Partner Signature</div>
-        </div>
-        <div style={{ textAlign: 'center', width: '210px' }}>
-          <div style={{ borderBottom: '1.5px solid #0f172a', height: '36px', marginBottom: '0.35rem' }}></div>
-          <div style={{ fontSize: '0.82rem', fontWeight: 800 }}>RAJIV PAL</div>
-          <div style={{ fontSize: '0.72rem', color: '#475569' }}>Authorized Signatory</div>
-          <div style={{ fontSize: '0.68rem', fontWeight: 700, color: '#1e3a8a' }}>For DKPT EXPORTS PVT LTD</div>
+          <div style={{ fontSize: '0.85rem', fontWeight: 800 }}>RAJIV PAL</div>
+          <div style={{ fontSize: '0.75rem', color: '#475569' }}>Authorized Signatory</div>
+          <div style={{ fontSize: '0.7rem', fontWeight: 700, color: '#1e3a8a' }}>For DKPT EXPORTS PVT LTD</div>
         </div>
       </div>
 
       {/* ========================================================================= */}
-      {/* MODAL 1: ADD / EDIT CAPITAL OR RECOVERY ENTRY                             */}
+      {/* MODAL 1: SET OPENING BALANCE                                              */}
+      {/* ========================================================================= */}
+      {showOpeningModal && (
+        <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(15, 23, 42, 0.6)', backdropFilter: 'blur(3px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: '1rem' }}>
+          <div className="glass-card" style={{ width: '100%', maxWidth: '440px', padding: '1.5rem', background: '#ffffff', borderRadius: '0.75rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem' }}>
+              <h3 style={{ fontSize: '1.1rem', fontWeight: 800, color: '#0f172a', margin: 0 }}>Set Opening Balance ({selectedPartner})</h3>
+              <button type="button" onClick={() => setShowOpeningModal(false)} style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: '#64748b' }}>
+                <X size={18} />
+              </button>
+            </div>
+            <p style={{ fontSize: '0.78rem', color: '#64748b', margin: '0 0 1rem 0' }}>
+              Total investment share receivable from <strong>{selectedPartner}</strong> as opening balance.
+            </p>
+
+            <form onSubmit={handleSaveOpening}>
+              <div style={{ marginBottom: '0.85rem' }}>
+                <label className="input-label" style={{ fontSize: '0.8rem', fontWeight: 600 }}>Opening Date *</label>
+                <input type="date" className="input-field" value={openDate} onChange={(e) => setOpenDate(e.target.value)} style={{ width: '100%', marginBottom: 0 }} required />
+              </div>
+
+              <div style={{ marginBottom: '0.85rem' }}>
+                <label className="input-label" style={{ fontSize: '0.8rem', fontWeight: 600 }}>Opening Amount Receivable (₹) *</label>
+                <input type="number" step="any" className="input-field" placeholder="e.g. 1000000" value={openAmount} onChange={(e) => setOpenAmount(e.target.value)} style={{ width: '100%', fontWeight: 800, fontSize: '1.05rem', color: '#1e3a8a', marginBottom: 0 }} required />
+              </div>
+
+              <div style={{ marginBottom: '1.15rem' }}>
+                <label className="input-label" style={{ fontSize: '0.8rem', fontWeight: 600 }}>Particulars / Note *</label>
+                <input type="text" className="input-field" value={openDesc} onChange={(e) => setOpenDesc(e.target.value)} style={{ width: '100%', marginBottom: 0 }} required />
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+                <button type="button" className="btn btn-secondary" onClick={() => setShowOpeningModal(false)}>Cancel</button>
+                <button type="submit" className="btn btn-primary" disabled={savingOpening}>{savingOpening ? 'Saving...' : 'Save Opening'}</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL 2: ADD / EDIT ENTRY                                                 */}
       {/* ========================================================================= */}
       {showEntryModal && (
         <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(15, 23, 42, 0.6)', backdropFilter: 'blur(3px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: '1rem' }}>
-          <div className="glass-card" style={{ width: '100%', maxWidth: '500px', padding: '1.5rem', background: '#ffffff', borderRadius: '0.75rem' }}>
+          <div className="glass-card" style={{ width: '100%', maxWidth: '460px', padding: '1.5rem', background: '#ffffff', borderRadius: '0.75rem' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
               <h3 style={{ fontSize: '1.1rem', fontWeight: 800, color: '#0f172a', margin: 0 }}>
-                {editingEntryId ? 'Edit Capital Entry' : 'Add Capital / Recovery Entry'}
+                {editingEntryId ? 'Edit Capital Entry' : `Add Entry — ${selectedPartner}`}
               </h3>
               <button type="button" onClick={() => setShowEntryModal(false)} style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: '#64748b' }}>
                 <X size={18} />
@@ -1188,39 +950,20 @@ const PartnerCapital = () => {
             </div>
 
             <form onSubmit={handleSaveEntry}>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem', marginBottom: '0.85rem' }}>
-                <div>
-                  <label className="input-label" style={{ fontSize: '0.8rem', fontWeight: 600 }}>Entry Date *</label>
-                  <input type="date" className="input-field" value={formDate} onChange={(e) => setFormDate(e.target.value)} style={{ width: '100%', marginBottom: 0 }} required />
-                </div>
-                <div>
-                  <label className="input-label" style={{ fontSize: '0.8rem', fontWeight: 600 }}>
-                    {formType === 'equalization_transfer' ? 'Paying Partner (+) *' : 'Partner *'}
-                  </label>
-                  <select className="input-field" value={formPartner} onChange={(e) => setFormPartner(e.target.value)} style={{ width: '100%', marginBottom: 0, fontWeight: 700 }}>
-                    <option value={partnerA}>{partnerA}</option>
-                    <option value={partnerB}>{partnerB}</option>
-                  </select>
-                </div>
+              <div style={{ marginBottom: '0.85rem' }}>
+                <label className="input-label" style={{ fontSize: '0.8rem', fontWeight: 600 }}>Date *</label>
+                <input type="date" className="input-field" value={formDate} onChange={(e) => setFormDate(e.target.value)} style={{ width: '100%', marginBottom: 0 }} required />
               </div>
 
               <div style={{ marginBottom: '0.85rem' }}>
-                <label className="input-label" style={{ fontSize: '0.8rem', fontWeight: 600 }}>Category *</label>
+                <label className="input-label" style={{ fontSize: '0.8rem', fontWeight: 600 }}>Entry Type *</label>
                 <select className="input-field" value={formType} onChange={(e) => setFormType(e.target.value)} style={{ width: '100%', marginBottom: 0, fontWeight: 600 }}>
-                  <option value="machinery_asset">Machinery / Fixed Asset Investment (+ Capital In)</option>
-                  <option value="cash_bank">Cash / Bank Capital Infused (+ Capital In)</option>
-                  <option value="profit_retained">Profit Retained / Gradual Recovery Credit (+ Capital In)</option>
-                  {!editingEntryId && (
-                    <option value="equalization_transfer">Direct Inter-Partner Equalization Transfer (From → To)</option>
-                  )}
-                  <option value="withdrawal">Capital Withdrawal / Drawings (- Capital Out)</option>
-                  <option value="opening">Opening Capital Balance (+ Capital In)</option>
+                  <option value="cash_paid">Direct Cash / Bank Paid by Partner (- Reduces Balance)</option>
+                  <option value="pnl_profit">Monthly P&L Profit Share Adjusted (- Reduces Balance)</option>
+                  <option value="investment_due">New Machinery / Investment Share Due (+ Adds to Due)</option>
+                  <option value="pnl_loss">Monthly P&L Loss Share Added (+ Adds to Due)</option>
+                  <option value="opening">Opening Balance Receivable (+ Adds to Due)</option>
                 </select>
-                {formType === 'equalization_transfer' && !editingEntryId && (
-                  <p style={{ fontSize: '0.72rem', color: '#b45309', margin: '0.25rem 0 0 0' }}>
-                    Records +{formPartner} Capital In and automatically deducts from {formPartner === partnerA ? partnerB : partnerA} (keeps total pool unchanged).
-                  </p>
-                )}
               </div>
 
               <div style={{ marginBottom: '0.85rem' }}>
@@ -1229,13 +972,13 @@ const PartnerCapital = () => {
               </div>
 
               <div style={{ marginBottom: '0.85rem' }}>
-                <label className="input-label" style={{ fontSize: '0.8rem', fontWeight: 600 }}>Description / Machinery / Recovery Note *</label>
-                <input type="text" className="input-field" placeholder="e.g. Embroidery Machine Purchase, Q3 Profit Share Adjusted..." value={formDesc} onChange={(e) => setFormDesc(e.target.value)} style={{ width: '100%', marginBottom: 0 }} required />
+                <label className="input-label" style={{ fontSize: '0.8rem', fontWeight: 600 }}>Particulars / Description *</label>
+                <input type="text" className="input-field" placeholder="e.g. Oct 2026 P&L Adjusted, Cash Transfer, New Machine..." value={formDesc} onChange={(e) => setFormDesc(e.target.value)} style={{ width: '100%', marginBottom: 0 }} required />
               </div>
 
               <div style={{ marginBottom: '1.15rem' }}>
-                <label className="input-label" style={{ fontSize: '0.8rem', fontWeight: 600 }}>Invoice / Bank Ref No (Optional)</label>
-                <input type="text" className="input-field" placeholder="e.g. INV-204, NEFT Ref..." value={formRef} onChange={(e) => setFormRef(e.target.value)} style={{ width: '100%', marginBottom: 0 }} />
+                <label className="input-label" style={{ fontSize: '0.8rem', fontWeight: 600 }}>Reference No (Optional)</label>
+                <input type="text" className="input-field" placeholder="e.g. Bank Ref, Bill No..." value={formRef} onChange={(e) => setFormRef(e.target.value)} style={{ width: '100%', marginBottom: 0 }} />
               </div>
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
@@ -1248,101 +991,25 @@ const PartnerCapital = () => {
       )}
 
       {/* ========================================================================= */}
-      {/* MODAL 2: FIRST-TIME OPENING CAPITAL SETUP                                 */}
+      {/* MODAL 3: CHANGE PIN                                                       */}
       {/* ========================================================================= */}
-      {showOpeningModal && (
+      {showPinModal && (
         <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(15, 23, 42, 0.6)', backdropFilter: 'blur(3px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: '1rem' }}>
-          <div className="glass-card" style={{ width: '100%', maxWidth: '500px', padding: '1.5rem', background: '#ffffff', borderRadius: '0.75rem' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem' }}>
-              <h3 style={{ fontSize: '1.1rem', fontWeight: 800, color: '#0f172a', margin: 0 }}>Set Opening Capital Balances</h3>
-              <button type="button" onClick={() => setShowOpeningModal(false)} style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: '#64748b' }}>
-                <X size={18} />
-              </button>
-            </div>
-            <p style={{ fontSize: '0.78rem', color: '#64748b', margin: '0 0 1rem 0' }}>
-              Enter the initial capital / machinery investment brought in by each partner at setup.
-            </p>
-
-            <form onSubmit={handleSaveOpeningCapital}>
-              <div style={{ marginBottom: '0.85rem' }}>
-                <label className="input-label" style={{ fontSize: '0.8rem', fontWeight: 600 }}>Opening As-Of Date *</label>
-                <input type="date" className="input-field" value={openDate} onChange={(e) => setOpenDate(e.target.value)} style={{ width: '100%', marginBottom: 0 }} required />
-              </div>
-
-              <div style={{ padding: '0.85rem', background: '#f8fafc', borderRadius: '0.5rem', border: '1px solid #e2e8f0', marginBottom: '0.85rem' }}>
-                <div style={{ fontSize: '0.82rem', fontWeight: 800, color: '#1e3a8a', marginBottom: '0.45rem' }}>{partnerA} (Opening)</div>
-                <input type="number" step="any" className="input-field" placeholder="Opening Capital Amount (₹)" value={openAmtA} onChange={(e) => setOpenAmtA(e.target.value)} style={{ width: '100%', marginBottom: '0.45rem', fontWeight: 700 }} />
-                <input type="text" className="input-field" placeholder="Description / Assets" value={openDescA} onChange={(e) => setOpenDescA(e.target.value)} style={{ width: '100%', marginBottom: 0, fontSize: '0.8rem' }} />
-              </div>
-
-              <div style={{ padding: '0.85rem', background: '#f8fafc', borderRadius: '0.5rem', border: '1px solid #e2e8f0', marginBottom: '1.15rem' }}>
-                <div style={{ fontSize: '0.82rem', fontWeight: 800, color: '#1e3a8a', marginBottom: '0.45rem' }}>{partnerB} (Opening)</div>
-                <input type="number" step="any" className="input-field" placeholder="Opening Capital Amount (₹)" value={openAmtB} onChange={(e) => setOpenAmtB(e.target.value)} style={{ width: '100%', marginBottom: '0.45rem', fontWeight: 700 }} />
-                <input type="text" className="input-field" placeholder="Description / Assets" value={openDescB} onChange={(e) => setOpenDescB(e.target.value)} style={{ width: '100%', marginBottom: 0, fontSize: '0.8rem' }} />
-              </div>
-
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
-                <button type="button" className="btn btn-secondary" onClick={() => setShowOpeningModal(false)}>Cancel</button>
-                <button type="submit" className="btn btn-primary" disabled={savingOpening}>{savingOpening ? 'Saving...' : 'Save Opening Balances'}</button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* ========================================================================= */}
-      {/* MODAL 3: SETTINGS (SHARE RATIO & SECURITY PIN)                            */}
-      {/* ========================================================================= */}
-      {showSettingsModal && (
-        <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(15, 23, 42, 0.6)', backdropFilter: 'blur(3px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: '1rem' }}>
-          <div className="glass-card" style={{ width: '100%', maxWidth: '460px', padding: '1.5rem', background: '#ffffff', borderRadius: '0.75rem' }}>
+          <div className="glass-card" style={{ width: '100%', maxWidth: '380px', padding: '1.5rem', background: '#ffffff', borderRadius: '0.75rem' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
-              <h3 style={{ fontSize: '1.1rem', fontWeight: 800, color: '#0f172a', margin: 0 }}>Capital Ratio & Security PIN</h3>
-              <button type="button" onClick={() => setShowSettingsModal(false)} style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: '#64748b' }}>
+              <h3 style={{ fontSize: '1.05rem', fontWeight: 800, color: '#0f172a', margin: 0 }}>Change Security PIN</h3>
+              <button type="button" onClick={() => setShowPinModal(false)} style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: '#64748b' }}>
                 <X size={18} />
               </button>
             </div>
-
-            <form onSubmit={handleSaveSettings}>
-              <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', marginBottom: '0.85rem' }}>
-                <button type="button" className="btn btn-secondary" style={{ fontSize: '0.74rem', padding: '0.28rem 0.6rem' }} onClick={() => { setCfgRatioA('66.67'); setCfgRatioB('33.33'); }}>
-                  Preset: 2/3 : 1/3 (66.67% / 33.33%)
-                </button>
-                <button type="button" className="btn btn-secondary" style={{ fontSize: '0.74rem', padding: '0.28rem 0.6rem' }} onClick={() => { setCfgRatioA('50.00'); setCfgRatioB('50.00'); }}>
-                  Preset: 50% / 50%
-                </button>
+            <form onSubmit={handleSaveNewPin}>
+              <div style={{ marginBottom: '1.1rem' }}>
+                <label className="input-label" style={{ fontSize: '0.8rem', fontWeight: 600 }}>New PIN (4–6 digits) *</label>
+                <input type="password" inputMode="numeric" maxLength={6} placeholder="Enter new PIN" value={newPinValue} onChange={(e) => setNewPinValue(e.target.value)} className="input-field" style={{ width: '100%', marginBottom: 0, fontWeight: 800, letterSpacing: '0.2em' }} required />
               </div>
-
-              <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '0.6rem', marginBottom: '0.75rem' }}>
-                <div>
-                  <label className="input-label" style={{ fontSize: '0.78rem', fontWeight: 600 }}>Partner A Name</label>
-                  <input type="text" className="input-field" value={cfgPartnerA} onChange={(e) => setCfgPartnerA(e.target.value)} style={{ width: '100%', marginBottom: 0, fontWeight: 700 }} required />
-                </div>
-                <div>
-                  <label className="input-label" style={{ fontSize: '0.78rem', fontWeight: 600 }}>Share %</label>
-                  <input type="number" step="0.01" className="input-field" value={cfgRatioA} onChange={(e) => setCfgRatioA(e.target.value)} style={{ width: '100%', marginBottom: 0, fontWeight: 700 }} required />
-                </div>
-              </div>
-
-              <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '0.6rem', marginBottom: '0.85rem' }}>
-                <div>
-                  <label className="input-label" style={{ fontSize: '0.78rem', fontWeight: 600 }}>Partner B Name</label>
-                  <input type="text" className="input-field" value={cfgPartnerB} onChange={(e) => setCfgPartnerB(e.target.value)} style={{ width: '100%', marginBottom: 0, fontWeight: 700 }} required />
-                </div>
-                <div>
-                  <label className="input-label" style={{ fontSize: '0.78rem', fontWeight: 600 }}>Share %</label>
-                  <input type="number" step="0.01" className="input-field" value={cfgRatioB} onChange={(e) => setCfgRatioB(e.target.value)} style={{ width: '100%', marginBottom: 0, fontWeight: 700 }} required />
-                </div>
-              </div>
-
-              <div style={{ marginBottom: '1.15rem' }}>
-                <label className="input-label" style={{ fontSize: '0.8rem', fontWeight: 600 }}>Change Security PIN (Leave blank to keep current)</label>
-                <input type="password" inputMode="numeric" maxLength={6} placeholder="New 4–6 digit PIN" value={cfgNewPin} onChange={(e) => setCfgNewPin(e.target.value)} className="input-field" style={{ width: '100%', marginBottom: 0 }} />
-              </div>
-
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
-                <button type="button" className="btn btn-secondary" onClick={() => setShowSettingsModal(false)}>Cancel</button>
-                <button type="submit" className="btn btn-primary" disabled={savingSettings}>{savingSettings ? 'Saving...' : 'Save Settings'}</button>
+                <button type="button" className="btn btn-secondary" onClick={() => setShowPinModal(false)}>Cancel</button>
+                <button type="submit" className="btn btn-primary" disabled={savingPin}>{savingPin ? 'Saving...' : 'Update PIN'}</button>
               </div>
             </form>
           </div>
