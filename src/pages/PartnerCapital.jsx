@@ -27,7 +27,10 @@ import {
   Copy,
   CloudUpload,
   KeyRound,
-  User
+  User,
+  CalendarRange,
+  Wrench,
+  Search
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 
@@ -38,14 +41,34 @@ const formatDate = (dateStr) => {
   return dateStr;
 };
 
+const getLastDayOfMonth = (ym) => {
+  if (!ym || !ym.includes('-')) return new Date().toISOString().split('T')[0];
+  const [y, m] = ym.split('-').map(Number);
+  const last = new Date(y, m, 0).getDate();
+  return `${y}-${String(m).padStart(2, '0')}-${String(last).padStart(2, '0')}`;
+};
+
+const getNextMonthVal = (ym) => {
+  if (!ym || !ym.includes('-')) return '2026-01';
+  const [y, m] = ym.split('-').map(Number);
+  const d = new Date(y, m, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+};
+
+const formatMonthLabel = (ym) => {
+  if (!ym || !ym.includes('-')) return '';
+  const [y, m] = ym.split('-').map(Number);
+  return new Date(y, m - 1, 1).toLocaleString('en-IN', { month: 'short', year: 'numeric' });
+};
+
 const ENTRY_TYPE_META = {
   opening: { label: 'Opening Balance Receivable', short: 'Opening', dir: 'debit', color: '#1e40af', bg: '#eff6ff' },
-  investment_due: { label: 'New Machinery / Investment Share Due', short: 'New Investment', dir: 'debit', color: '#0369a1', bg: '#e0f2fe' },
-  pnl_profit: { label: 'Monthly P&L Profit Share Adjusted', short: 'P&L Profit', dir: 'credit', color: '#15803d', bg: '#dcfce7' },
-  pnl_loss: { label: 'Monthly P&L Loss Share Added', short: 'P&L Loss', dir: 'debit', color: '#b91c1c', bg: '#fee2e2' },
-  cash_paid: { label: 'Direct Cash / Bank Paid by Partner', short: 'Cash / Bank Paid', dir: 'credit', color: '#7c3aed', bg: '#f5f3ff' },
+  investment_due: { label: 'New Machine / Investment Share Due', short: 'Machine / Inv.', dir: 'debit', color: '#0369a1', bg: '#e0f2fe' },
+  pnl_profit: { label: 'Monthly P&L Profit Adjusted', short: 'P&L Profit', dir: 'credit', color: '#15803d', bg: '#dcfce7' },
+  pnl_loss: { label: 'Monthly P&L Loss Added', short: 'P&L Loss', dir: 'debit', color: '#b91c1c', bg: '#fee2e2' },
+  cash_paid: { label: 'Direct Cash / Bank Paid', short: 'Cash / Bank', dir: 'credit', color: '#7c3aed', bg: '#f5f3ff' },
   // Legacy compatibility labels
-  machinery_asset: { label: 'Machinery / Asset Share', short: 'Machinery', dir: 'debit', color: '#0369a1', bg: '#e0f2fe' },
+  machinery_asset: { label: 'Machinery / Asset Share', short: 'Machine / Inv.', dir: 'debit', color: '#0369a1', bg: '#e0f2fe' },
   profit_retained: { label: 'Profit Share Adjusted', short: 'P&L Profit', dir: 'credit', color: '#15803d', bg: '#dcfce7' },
   cash_bank: { label: 'Cash / Bank Paid', short: 'Cash / Bank', dir: 'credit', color: '#7c3aed', bg: '#f5f3ff' }
 };
@@ -107,6 +130,10 @@ const PartnerCapital = () => {
   const [loading, setLoading] = useState(true);
   const [statusMsg, setStatusMsg] = useState('');
 
+  // Passbook Filter & Search
+  const [filterType, setFilterType] = useState('all'); // 'all' | 'due' | 'pnl' | 'cash'
+  const [searchText, setSearchText] = useState('');
+
   // Modal: Opening Balance
   const [showOpeningModal, setShowOpeningModal] = useState(false);
   const [openDate, setOpenDate] = useState(new Date().toISOString().split('T')[0]);
@@ -114,7 +141,22 @@ const PartnerCapital = () => {
   const [openDesc, setOpenDesc] = useState('Opening Capital Investment Share Receivable');
   const [savingOpening, setSavingOpening] = useState(false);
 
-  // Modal: Add / Edit Entry
+  // Modal: Add New Machine / Investment Share Due (Direct Value — No %)
+  const [showMachineModal, setShowMachineModal] = useState(false);
+  const [machDate, setMachDate] = useState(new Date().toISOString().split('T')[0]);
+  const [machDesc, setMachDesc] = useState('New Machine Investment Share');
+  const [machAmount, setMachAmount] = useState('');
+  const [machRef, setMachRef] = useState('');
+  const [savingMachine, setSavingMachine] = useState(false);
+
+  // Modal: Bulk Past Months Entry (Copy History)
+  const [showBulkModal, setShowBulkModal] = useState(false);
+  const [bulkRows, setBulkRows] = useState([
+    { id: 1, month: '2025-10', type: 'pnl_profit', amount: '', note: '' }
+  ]);
+  const [savingBulk, setSavingBulk] = useState(false);
+
+  // Modal: Add / Edit Single Entry
   const [showEntryModal, setShowEntryModal] = useState(false);
   const [editingEntryId, setEditingEntryId] = useState(null);
   const [formDate, setFormDate] = useState(new Date().toISOString().split('T')[0]);
@@ -145,9 +187,7 @@ const PartnerCapital = () => {
     try {
       setLoading(true);
       const cfgRes = await getPartnerCapitalSettings();
-      if (cfgRes?.settings) {
-        setSettings(cfgRes.settings);
-      }
+      if (cfgRes?.settings) setSettings(cfgRes.settings);
       setIsLocalFallback(Boolean(cfgRes?.isLocalFallback));
     } catch (err) {
       console.error('Failed to load settings:', err);
@@ -223,8 +263,7 @@ const PartnerCapital = () => {
     setTimeout(() => setStatusMsg(''), 6000);
   };
 
-  // Compute clean Passbook ledger & running balance
-  // Note: 'debit' = Capital Receivable Due (+), 'credit' = Adjusted via P&L / Cash Paid (-)
+  // Compute full chronological Passbook + rich MD card breakdowns
   const { passbookRows, summary } = useMemo(() => {
     const sorted = [...entries].sort((a, b) => {
       const cmp = String(a.entry_date).localeCompare(String(b.entry_date));
@@ -236,40 +275,83 @@ const PartnerCapital = () => {
     let totalDue = 0;
     let totalAdjusted = 0;
 
+    let openingTotal = 0;
+    let machineAddedTotal = 0;
+    let lossAddedTotal = 0;
+    let pnlProfitAdjustedTotal = 0;
+    let cashPaidTotal = 0;
+    let adjustedCount = 0;
+
     const rows = sorted.map((row) => {
       const amt = Number(row.amount) || 0;
       const isDue = row.direction === 'debit';
       if (isDue) {
         totalDue += amt;
         runningBalance += amt;
+        if (row.entry_type === 'opening') openingTotal += amt;
+        else if (row.entry_type === 'pnl_loss') lossAddedTotal += amt;
+        else machineAddedTotal += amt;
       } else {
         totalAdjusted += amt;
         runningBalance -= amt;
+        adjustedCount += 1;
+        if (row.entry_type === 'cash_paid' || row.entry_type === 'cash_bank') cashPaidTotal += amt;
+        else pnlProfitAdjustedTotal += amt;
       }
-      return {
-        ...row,
-        amount: amt,
-        isDue,
-        runningBalance
-      };
+      return { ...row, amount: amt, isDue, runningBalance };
     });
 
+    const remainingBalance = totalDue - totalAdjusted;
     const progressPct = totalDue > 0
       ? Math.min(100, Math.max(0, (totalAdjusted / totalDue) * 100))
       : (totalAdjusted > 0 ? 100 : 0);
+
+    const avgRecovery = adjustedCount > 0 ? totalAdjusted / adjustedCount : 0;
+    const estMonthsLeft = avgRecovery > 0 && remainingBalance > 0
+      ? Math.ceil(remainingBalance / avgRecovery)
+      : 0;
 
     return {
       passbookRows: rows,
       summary: {
         totalDue,
         totalAdjusted,
-        remainingBalance: totalDue - totalAdjusted,
-        progressPct
+        remainingBalance,
+        progressPct,
+        openingTotal,
+        machineAddedTotal,
+        lossAddedTotal,
+        pnlProfitAdjustedTotal,
+        cashPaidTotal,
+        avgRecovery,
+        estMonthsLeft
       }
     };
   }, [entries]);
 
-  // Open / Save Opening Balance (Updates React state directly -> 0 extra read egress)
+  // Filtered rows for display
+  const filteredRows = useMemo(() => {
+    return passbookRows.filter((row) => {
+      if (filterType === 'due' && !row.isDue) return false;
+      if (filterType === 'pnl' && row.entry_type !== 'pnl_profit' && row.entry_type !== 'pnl_loss' && row.entry_type !== 'profit_retained') {
+        return false;
+      }
+      if (filterType === 'cash' && row.entry_type !== 'cash_paid' && row.entry_type !== 'cash_bank') {
+        return false;
+      }
+      if (searchText.trim()) {
+        const q = searchText.toLowerCase();
+        return (
+          (row.description && row.description.toLowerCase().includes(q)) ||
+          (row.reference_no && row.reference_no.toLowerCase().includes(q)) ||
+          String(row.amount).includes(q)
+        );
+      }
+      return true;
+    });
+  }, [passbookRows, filterType, searchText]);
+
+  // 1. Opening Balance Save
   const handleOpenOpeningModal = () => {
     const existing = entries.find(e => e.entry_type === 'opening');
     setOpenDate(existing?.entry_date || new Date().toISOString().split('T')[0]);
@@ -331,7 +413,153 @@ const PartnerCapital = () => {
     }
   };
 
-  // Add / Edit Entry
+  // 2. Add New Machine / Investment Share Due (Direct Receivable Amount — No %)
+  const handleOpenMachineModal = () => {
+    setMachDate(new Date().toISOString().split('T')[0]);
+    setMachDesc('New Machine Investment Share');
+    setMachAmount('');
+    setMachRef('');
+    setShowMachineModal(true);
+  };
+
+  const handleSaveMachineInvestment = async (e) => {
+    e.preventDefault();
+    const amt = Number(machAmount) || 0;
+    if (amt <= 0) {
+      alert(`Please enter ${selectedPartner}'s payable share amount.`);
+      return;
+    }
+    if (!machDesc.trim()) {
+      alert('Please enter machine or investment description.');
+      return;
+    }
+
+    try {
+      setSavingMachine(true);
+      const created = await addPartnerCapitalEntry(
+        {
+          entry_date: machDate,
+          partner_name: selectedPartner,
+          entry_type: 'investment_due',
+          direction: 'debit',
+          amount: amt,
+          description: machDesc.trim(),
+          reference_no: machRef.trim() || null
+        },
+        isLocalFallback
+      );
+      setEntries(prev => [...prev, ...(created || [])]);
+      setShowMachineModal(false);
+      setStatusMsg(`Added ₹ ${amt.toLocaleString('en-IN')} (${machDesc.trim()}) to ${selectedPartner}'s Receivable.`);
+      setTimeout(() => setStatusMsg(''), 4000);
+    } catch (err) {
+      alert('Failed to add machine/investment entry: ' + (err.message || 'Error'));
+    } finally {
+      setSavingMachine(false);
+    }
+  };
+
+  // 3. Bulk Past Months Copy History Handlers
+  const handleOpenBulkModal = () => {
+    setBulkRows([
+      { id: Date.now(), month: '2025-10', type: 'pnl_profit', amount: '', note: '' },
+      { id: Date.now() + 1, month: '2025-11', type: 'pnl_profit', amount: '', note: '' },
+      { id: Date.now() + 2, month: '2025-12', type: 'pnl_profit', amount: '', note: '' }
+    ]);
+    setShowBulkModal(true);
+  };
+
+  const handleAddBulkNextMonthRow = () => {
+    const last = bulkRows[bulkRows.length - 1];
+    const nextMonth = last ? getNextMonthVal(last.month) : '2026-01';
+    setBulkRows([
+      ...bulkRows,
+      { id: Date.now() + Math.random(), month: nextMonth, type: 'pnl_profit', amount: '', note: '' }
+    ]);
+  };
+
+  const handleBulkRowChange = (id, field, value) => {
+    setBulkRows(prev => prev.map(r => (r.id === id ? { ...r, [field]: value } : r)));
+  };
+
+  const handleRemoveBulkRow = (id) => {
+    if (bulkRows.length === 1) return;
+    setBulkRows(prev => prev.filter(r => r.id !== id));
+  };
+
+  const bulkSummary = useMemo(() => {
+    let addDue = 0;
+    let deductAdj = 0;
+    let validCount = 0;
+    bulkRows.forEach(r => {
+      const amt = Number(r.amount) || 0;
+      if (amt > 0 && r.month) {
+        validCount += 1;
+        if (r.type === 'pnl_loss' || r.type === 'investment_due') addDue += amt;
+        else deductAdj += amt;
+      }
+    });
+    return { validCount, addDue, deductAdj, netChange: addDue - deductAdj };
+  }, [bulkRows]);
+
+  const handleSaveBulkPastMonths = async (e) => {
+    e.preventDefault();
+    const valid = bulkRows.filter(r => Number(r.amount) > 0 && r.month);
+    if (valid.length === 0) {
+      alert('Please enter an amount for at least one month.');
+      return;
+    }
+
+    // Duplicate protection check against existing entries
+    const duplicates = valid.filter(r => {
+      const refTag = `COPY_${r.month}_${r.type}`;
+      return entries.some(ex => ex.reference_no === refTag);
+    });
+    if (duplicates.length > 0) {
+      const dupLabels = duplicates.map(d => `${formatMonthLabel(d.month)} (${ENTRY_TYPE_META[d.type]?.short})`).join(', ');
+      if (!window.confirm(`Warning: Similar past-month entries already exist for: ${dupLabels}.\n\nDo you still want to save these rows?`)) {
+        return;
+      }
+    }
+
+    const payloads = valid.map(r => {
+      const mLabel = formatMonthLabel(r.month);
+      const defaultDesc =
+        r.type === 'pnl_profit'
+          ? `${mLabel} P&L Profit Adjusted (Copy Ledger)`
+          : (r.type === 'pnl_loss'
+              ? `${mLabel} P&L Loss Added (Copy Ledger)`
+              : (r.type === 'cash_paid'
+                  ? `${mLabel} Cash / Bank Paid (Copy Ledger)`
+                  : `${mLabel} New Investment Share (Copy Ledger)`));
+
+      return {
+        entry_date: getLastDayOfMonth(r.month),
+        partner_name: selectedPartner,
+        entry_type: r.type,
+        direction: ENTRY_TYPE_META[r.type]?.dir || 'credit',
+        amount: Number(r.amount),
+        description: r.note.trim() ? `${mLabel} — ${r.note.trim()}` : defaultDesc,
+        reference_no: `COPY_${r.month}_${r.type}`
+      };
+    });
+
+    try {
+      setSavingBulk(true);
+      // 1 single batch insert call (minimal Supabase egress)
+      const created = await addPartnerCapitalEntry(payloads, isLocalFallback);
+      setEntries(prev => [...prev, ...(created || [])]);
+      setShowBulkModal(false);
+      setStatusMsg(`Saved ${payloads.length} past month entry/entries to ${selectedPartner}'s Passbook.`);
+      setTimeout(() => setStatusMsg(''), 4500);
+    } catch (err) {
+      alert('Failed to save bulk past months: ' + (err.message || 'Error'));
+    } finally {
+      setSavingBulk(false);
+    }
+  };
+
+  // 4. Add / Edit Single Entry
   const openAddEntryModal = () => {
     setEditingEntryId(null);
     setFormDate(new Date().toISOString().split('T')[0]);
@@ -431,7 +659,7 @@ const PartnerCapital = () => {
     }
   };
 
-  // Excel Export (Clean Passbook)
+  // Excel Export
   const exportToExcel = () => {
     const wsData = [
       ['DKPT EXPORTS PVT LTD'],
@@ -439,7 +667,7 @@ const PartnerCapital = () => {
       [`Generated On: ${new Date().toLocaleDateString('en-IN')} ${new Date().toLocaleTimeString('en-IN')}`],
       [],
       ['Total Investment Share Due (₹)', summary.totalDue],
-      ['Total Adjusted via P&L & Payments (₹)', summary.totalAdjusted],
+      ['Total Adjusted via P&L & Cash (₹)', summary.totalAdjusted],
       ['Net Balance Still Receivable (₹)', summary.remainingBalance],
       [],
       ['Date', 'Category', 'Particulars / Period', 'Ref', 'Receivable (+ ₹)', 'Adjusted / Paid (- ₹)', 'Remaining Balance (₹)']
@@ -551,7 +779,7 @@ const PartnerCapital = () => {
   }
 
   return (
-    <div className="partner-sheet-container" style={{ maxWidth: '1200px', margin: '0 auto', paddingBottom: '3rem' }}>
+    <div className="partner-sheet-container" style={{ maxWidth: '1220px', margin: '0 auto', paddingBottom: '3rem' }}>
       {/* Print Letterhead */}
       <div className="print-only" style={{ marginBottom: '0.9rem', borderBottom: '2px solid #0f172a', paddingBottom: '0.45rem' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
@@ -583,7 +811,7 @@ const PartnerCapital = () => {
                 Partner Capital Passbook
               </h1>
               <p style={{ fontSize: '0.78rem', color: '#64748b', margin: '0.12rem 0 0 0' }}>
-                DKPT EXPORTS PVT LTD — Capital investment receivable, P&L share adjustments & balance due
+                DKPT EXPORTS PVT LTD — Capital receivable, machine additions, copy history & P&L adjustments
               </p>
             </div>
           </div>
@@ -605,56 +833,76 @@ const PartnerCapital = () => {
               type="button"
               className="btn btn-secondary"
               onClick={handleOpenOpeningModal}
-              style={{ fontSize: '0.78rem', padding: '0.38rem 0.7rem', display: 'flex', alignItems: 'center', gap: '0.3rem', color: '#1e40af', fontWeight: 700 }}
+              style={{ fontSize: '0.76rem', padding: '0.36rem 0.65rem', display: 'flex', alignItems: 'center', gap: '0.3rem', color: '#1e40af', fontWeight: 700 }}
             >
-              <Landmark size={14} /> Set Opening Balance
+              <Landmark size={14} /> Set Opening
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={handleOpenMachineModal}
+              style={{ fontSize: '0.76rem', padding: '0.36rem 0.65rem', display: 'flex', alignItems: 'center', gap: '0.3rem', color: '#0369a1', borderColor: '#bae6fd', background: '#f0f9ff', fontWeight: 700 }}
+            >
+              <Wrench size={14} /> + New Machine / Inv.
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={handleOpenBulkModal}
+              style={{ fontSize: '0.76rem', padding: '0.36rem 0.65rem', display: 'flex', alignItems: 'center', gap: '0.3rem', color: '#6d28d9', borderColor: '#ddd6fe', background: '#f5f3ff', fontWeight: 700 }}
+            >
+              <CalendarRange size={14} /> + Past Months Bulk
             </button>
             <button
               type="button"
               className="btn btn-primary"
               onClick={openAddEntryModal}
-              style={{ fontSize: '0.78rem', padding: '0.38rem 0.75rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}
+              style={{ fontSize: '0.76rem', padding: '0.36rem 0.7rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}
             >
               <Plus size={14} /> Add Entry
             </button>
+
             <button
               type="button"
               className="btn btn-secondary"
               onClick={exportToExcel}
-              style={{ fontSize: '0.78rem', padding: '0.38rem 0.6rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}
+              style={{ fontSize: '0.76rem', padding: '0.36rem 0.55rem', display: 'flex', alignItems: 'center', gap: '0.25rem' }}
+              title="Export Excel"
             >
-              <Download size={14} style={{ color: '#16a34a' }} /> Excel
+              <Download size={14} style={{ color: '#16a34a' }} />
             </button>
             <button
               type="button"
               className="btn btn-secondary"
               onClick={handlePrintOrPDF}
-              style={{ fontSize: '0.78rem', padding: '0.38rem 0.6rem', display: 'flex', alignItems: 'center', gap: '0.3rem', color: '#dc2626', borderColor: '#fca5a5' }}
+              style={{ fontSize: '0.76rem', padding: '0.36rem 0.55rem', display: 'flex', alignItems: 'center', gap: '0.25rem', color: '#dc2626', borderColor: '#fca5a5' }}
+              title="Save as PDF"
             >
-              <FileText size={14} style={{ color: '#dc2626' }} /> PDF
+              <FileText size={14} style={{ color: '#dc2626' }} />
             </button>
             <button
               type="button"
               className="btn btn-secondary"
               onClick={handlePrintOrPDF}
-              style={{ fontSize: '0.78rem', padding: '0.38rem 0.6rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}
+              style={{ fontSize: '0.76rem', padding: '0.36rem 0.55rem', display: 'flex', alignItems: 'center', gap: '0.25rem' }}
+              title="Print Statement"
             >
-              <Printer size={14} /> Print
+              <Printer size={14} />
             </button>
             <button
               type="button"
               className="btn btn-secondary"
               onClick={() => { setNewPinValue(''); setShowPinModal(true); }}
-              style={{ fontSize: '0.78rem', padding: '0.38rem 0.6rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}
+              style={{ fontSize: '0.76rem', padding: '0.36rem 0.55rem', display: 'flex', alignItems: 'center', gap: '0.25rem' }}
               title="Change Security PIN"
             >
-              <KeyRound size={14} /> PIN
+              <KeyRound size={14} />
             </button>
             <button
               type="button"
               className="btn btn-secondary"
               onClick={() => loadEntriesForPartner(selectedPartner)}
-              style={{ fontSize: '0.78rem', padding: '0.38rem 0.55rem' }}
+              style={{ fontSize: '0.76rem', padding: '0.36rem 0.55rem' }}
               title="Refresh"
             >
               <RotateCcw size={14} className={loading ? 'animate-spin' : ''} />
@@ -663,9 +911,10 @@ const PartnerCapital = () => {
               type="button"
               className="btn btn-secondary"
               onClick={handleLockSheet}
-              style={{ fontSize: '0.78rem', padding: '0.38rem 0.6rem', display: 'flex', alignItems: 'center', gap: '0.3rem', color: '#dc2626', borderColor: '#fecaca', background: '#fef2f2' }}
+              style={{ fontSize: '0.76rem', padding: '0.36rem 0.55rem', display: 'flex', alignItems: 'center', gap: '0.25rem', color: '#dc2626', borderColor: '#fecaca', background: '#fef2f2' }}
+              title="Lock Sheet"
             >
-              <Lock size={14} /> Lock
+              <Lock size={14} />
             </button>
           </div>
         </div>
@@ -712,20 +961,24 @@ const PartnerCapital = () => {
       )}
 
       {/* ========================================================================= */}
-      {/* 3 SIMPLE SUMMARY CARDS (2-SECOND MD CLARITY)                              */}
+      {/* 3 SIMPLE SUMMARY CARDS WITH CLEAN SUB-BREAKDOWN                           */}
       {/* ========================================================================= */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '1rem', marginBottom: '1.25rem' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(270px, 1fr))', gap: '1rem', marginBottom: '1.25rem' }}>
         {/* Card 1 */}
         <div className="glass-card" style={{ padding: '1.15rem', background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '0.75rem' }}>
           <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#64748b', textTransform: 'uppercase' }}>
             1. Total Investment Share Due
           </span>
-          <div style={{ fontSize: '1.65rem', fontWeight: 900, color: '#1e3a8a', marginTop: '0.35rem' }}>
+          <div style={{ fontSize: '1.65rem', fontWeight: 900, color: '#1e3a8a', marginTop: '0.3rem' }}>
             ₹ {summary.totalDue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
           </div>
-          <p style={{ fontSize: '0.75rem', color: '#64748b', margin: '0.2rem 0 0 0' }}>
-            Opening capital + any new capital / loss added
-          </p>
+          <div style={{ fontSize: '0.73rem', color: '#475569', marginTop: '0.35rem', display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+            <span>Opening: <strong>₹{summary.openingTotal.toLocaleString('en-IN')}</strong></span>
+            <span>| Machines: <strong>₹{summary.machineAddedTotal.toLocaleString('en-IN')}</strong></span>
+            {summary.lossAddedTotal > 0 && (
+              <span style={{ color: '#b91c1c' }}>| Loss: <strong>₹{summary.lossAddedTotal.toLocaleString('en-IN')}</strong></span>
+            )}
+          </div>
         </div>
 
         {/* Card 2 */}
@@ -733,12 +986,13 @@ const PartnerCapital = () => {
           <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#15803d', textTransform: 'uppercase' }}>
             2. Total Adjusted (P&L Profit + Cash)
           </span>
-          <div style={{ fontSize: '1.65rem', fontWeight: 900, color: '#15803d', marginTop: '0.35rem' }}>
+          <div style={{ fontSize: '1.65rem', fontWeight: 900, color: '#15803d', marginTop: '0.3rem' }}>
             ₹ {summary.totalAdjusted.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
           </div>
-          <p style={{ fontSize: '0.75rem', color: '#166534', margin: '0.2rem 0 0 0' }}>
-            Recovered via monthly Profit & Loss / direct payments
-          </p>
+          <div style={{ fontSize: '0.73rem', color: '#166534', marginTop: '0.35rem', display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+            <span>P&L Profit: <strong>₹{summary.pnlProfitAdjustedTotal.toLocaleString('en-IN')}</strong></span>
+            <span>| Cash Paid: <strong>₹{summary.cashPaidTotal.toLocaleString('en-IN')}</strong></span>
+          </div>
         </div>
 
         {/* Card 3 */}
@@ -756,13 +1010,15 @@ const PartnerCapital = () => {
               ? '3. Balance Still Receivable (Due)'
               : (summary.remainingBalance === 0 ? '3. Fully Settled (Nil Balance)' : '3. Excess Recovered / Credit')}
           </span>
-          <div style={{ fontSize: '1.65rem', fontWeight: 900, color: summary.remainingBalance > 0 ? '#e11d48' : '#15803d', marginTop: '0.35rem' }}>
+          <div style={{ fontSize: '1.65rem', fontWeight: 900, color: summary.remainingBalance > 0 ? '#e11d48' : '#15803d', marginTop: '0.3rem' }}>
             ₹ {Math.abs(summary.remainingBalance).toLocaleString('en-IN', { maximumFractionDigits: 2 })}
           </div>
-          <div style={{ marginTop: '0.45rem' }}>
+          <div style={{ marginTop: '0.4rem' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.72rem', fontWeight: 700, color: '#475569', marginBottom: '0.2rem' }}>
-              <span>Recovery Progress</span>
-              <span>{summary.progressPct.toFixed(1)}% Recovered</span>
+              <span>Recovery: {summary.progressPct.toFixed(1)}%</span>
+              {summary.estMonthsLeft > 0 && (
+                <span style={{ color: '#1e40af' }}>~{summary.estMonthsLeft} mo left @ avg ₹{Math.round(summary.avgRecovery).toLocaleString('en-IN')}</span>
+              )}
             </div>
             <div style={{ width: '100%', height: '7px', background: '#e2e8f0', borderRadius: '1rem', overflow: 'hidden' }}>
               <div style={{ width: `${summary.progressPct}%`, height: '100%', background: summary.remainingBalance <= 0 ? '#16a34a' : '#2563eb' }} />
@@ -772,16 +1028,56 @@ const PartnerCapital = () => {
       </div>
 
       {/* ========================================================================= */}
-      {/* SIMPLE PASSBOOK TABLE                                                     */}
+      {/* SIMPLE PASSBOOK TABLE WITH QUICK FILTER PILLS                             */}
       {/* ========================================================================= */}
       <div className="glass-card" style={{ padding: '1.15rem', background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '0.75rem' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem', flexWrap: 'wrap', gap: '0.5rem' }}>
-          <h2 style={{ fontSize: '1rem', fontWeight: 800, color: '#0f172a', margin: 0 }}>
-            {selectedPartner} — Capital Account Passbook
-          </h2>
-          <span className="no-print" style={{ fontSize: '0.76rem', color: '#64748b' }}>
-            Tip: Monthly Profit & Loss share can be posted directly from the <strong>Profit & Loss</strong> page.
-          </span>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem', flexWrap: 'wrap', gap: '0.6rem' }}>
+          <div>
+            <h2 style={{ fontSize: '1rem', fontWeight: 800, color: '#0f172a', margin: 0 }}>
+              {selectedPartner} — Capital Account Passbook
+            </h2>
+            <p className="no-print" style={{ fontSize: '0.75rem', color: '#64748b', margin: '0.15rem 0 0 0' }}>
+              Use <strong>+ Past Months Bulk</strong> for pre-Sep 2026 copy entries, and <strong>Profit & Loss</strong> page for Sep 2026+ automatic adjustments.
+            </p>
+          </div>
+
+          <div className="no-print" style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+            {[
+              { id: 'all', label: `All (${passbookRows.length})` },
+              { id: 'due', label: 'Opening & Machines (+)' },
+              { id: 'pnl', label: 'P&L Adjustments' },
+              { id: 'cash', label: 'Cash Paid (-)' }
+            ].map(pill => (
+              <button
+                key={pill.id}
+                type="button"
+                onClick={() => setFilterType(pill.id)}
+                style={{
+                  fontSize: '0.73rem',
+                  padding: '0.26rem 0.6rem',
+                  borderRadius: '0.35rem',
+                  border: filterType === pill.id ? '1px solid #1e40af' : '1px solid #cbd5e1',
+                  background: filterType === pill.id ? '#1e40af' : '#f8fafc',
+                  color: filterType === pill.id ? '#ffffff' : '#334155',
+                  fontWeight: 700,
+                  cursor: 'pointer'
+                }}
+              >
+                {pill.label}
+              </button>
+            ))}
+
+            <div style={{ position: 'relative' }}>
+              <Search size={13} style={{ position: 'absolute', left: '0.5rem', top: '50%', transform: 'translateY(-50%)', color: '#94a3b8' }} />
+              <input
+                type="text"
+                placeholder="Search..."
+                value={searchText}
+                onChange={(e) => setSearchText(e.target.value)}
+                style={{ padding: '0.24rem 0.5rem 0.24rem 1.55rem', fontSize: '0.76rem', border: '1px solid #cbd5e1', borderRadius: '0.35rem', outline: 'none', width: '130px' }}
+              />
+            </div>
+          </div>
         </div>
 
         <div className="table-container" style={{ border: '1px solid #e2e8f0', borderRadius: '0.4rem' }}>
@@ -798,14 +1094,16 @@ const PartnerCapital = () => {
               </tr>
             </thead>
             <tbody>
-              {passbookRows.length === 0 ? (
+              {filteredRows.length === 0 ? (
                 <tr>
                   <td colSpan="7" style={{ textAlign: 'center', padding: '2.25rem', color: '#94a3b8', fontSize: '0.86rem' }}>
-                    No entries yet for <strong>{selectedPartner}</strong>. Click <strong>"Set Opening Balance"</strong> above to enter initial investment due.
+                    {passbookRows.length === 0
+                      ? <>No entries yet for <strong>{selectedPartner}</strong>. Click <strong>"Set Opening"</strong> above to enter initial investment due.</>
+                      : 'No entries match the current filter.'}
                   </td>
                 </tr>
               ) : (
-                passbookRows.map((row) => {
+                filteredRows.map((row) => {
                   const meta = ENTRY_TYPE_META[row.entry_type] || { short: row.entry_type, color: '#334155', bg: '#f1f5f9' };
                   return (
                     <tr key={row.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
@@ -860,7 +1158,7 @@ const PartnerCapital = () => {
             <tfoot>
               <tr style={{ background: '#f8fafc', fontWeight: 800, borderTop: '2px solid #cbd5e1' }}>
                 <td colSpan="3" style={{ padding: '0.6rem 0.75rem', fontSize: '0.86rem', color: '#0f172a' }}>
-                  Passbook Totals ({selectedPartner})
+                  Overall Account Totals ({selectedPartner})
                 </td>
                 <td style={{ padding: '0.6rem 0.75rem', textAlign: 'right', color: '#b91c1c', fontSize: '0.9rem' }}>
                   ₹ {summary.totalDue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
@@ -906,7 +1204,7 @@ const PartnerCapital = () => {
               </button>
             </div>
             <p style={{ fontSize: '0.78rem', color: '#64748b', margin: '0 0 1rem 0' }}>
-              Total investment share receivable from <strong>{selectedPartner}</strong> as opening balance.
+              Initial capital investment receivable from <strong>{selectedPartner}</strong>.
             </p>
 
             <form onSubmit={handleSaveOpening}>
@@ -917,7 +1215,7 @@ const PartnerCapital = () => {
 
               <div style={{ marginBottom: '0.85rem' }}>
                 <label className="input-label" style={{ fontSize: '0.8rem', fontWeight: 600 }}>Opening Amount Receivable (₹) *</label>
-                <input type="number" step="any" className="input-field" placeholder="e.g. 1000000" value={openAmount} onChange={(e) => setOpenAmount(e.target.value)} style={{ width: '100%', fontWeight: 800, fontSize: '1.05rem', color: '#1e3a8a', marginBottom: 0 }} required />
+                <input type="number" step="any" className="input-field" placeholder="e.g. 2000000" value={openAmount} onChange={(e) => setOpenAmount(e.target.value)} style={{ width: '100%', fontWeight: 800, fontSize: '1.05rem', color: '#1e3a8a', marginBottom: 0 }} required />
               </div>
 
               <div style={{ marginBottom: '1.15rem' }}>
@@ -935,7 +1233,216 @@ const PartnerCapital = () => {
       )}
 
       {/* ========================================================================= */}
-      {/* MODAL 2: ADD / EDIT ENTRY                                                 */}
+      {/* MODAL 2: ADD NEW MACHINE / INVESTMENT (DIRECT SHARE AMOUNT — NO %)        */}
+      {/* ========================================================================= */}
+      {showMachineModal && (
+        <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(15, 23, 42, 0.6)', backdropFilter: 'blur(3px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: '1rem' }}>
+          <div className="glass-card" style={{ width: '100%', maxWidth: '460px', padding: '1.5rem', background: '#ffffff', borderRadius: '0.75rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.45rem' }}>
+              <h3 style={{ fontSize: '1.1rem', fontWeight: 800, color: '#0369a1', margin: 0, display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                <Wrench size={18} /> New Machine / Investment Due
+              </h3>
+              <button type="button" onClick={() => setShowMachineModal(false)} style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: '#64748b' }}>
+                <X size={18} />
+              </button>
+            </div>
+            <p style={{ fontSize: '0.78rem', color: '#64748b', margin: '0 0 0.9rem 0' }}>
+              Enter the exact amount <strong>{selectedPartner}</strong> needs to contribute for a new machine or company investment.
+            </p>
+
+            {/* Quick preset labels */}
+            <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', marginBottom: '0.85rem' }}>
+              {['New Machine Investment Share', 'Factory Setup / Equipment Share', 'Additional Capital Share'].map(label => (
+                <button
+                  key={label}
+                  type="button"
+                  onClick={() => setMachDesc(label)}
+                  style={{
+                    fontSize: '0.72rem',
+                    padding: '0.24rem 0.55rem',
+                    borderRadius: '1rem',
+                    border: '1px solid #bae6fd',
+                    background: machDesc === label ? '#0369a1' : '#f0f9ff',
+                    color: machDesc === label ? '#ffffff' : '#0369a1',
+                    fontWeight: 600,
+                    cursor: 'pointer'
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <form onSubmit={handleSaveMachineInvestment}>
+              <div style={{ marginBottom: '0.8rem' }}>
+                <label className="input-label" style={{ fontSize: '0.8rem', fontWeight: 600 }}>Date *</label>
+                <input type="date" className="input-field" value={machDate} onChange={(e) => setMachDate(e.target.value)} style={{ width: '100%', marginBottom: 0 }} required />
+              </div>
+
+              <div style={{ marginBottom: '0.8rem' }}>
+                <label className="input-label" style={{ fontSize: '0.8rem', fontWeight: 600 }}>Machine / Investment Particulars *</label>
+                <input type="text" className="input-field" placeholder="e.g. New Knitting Machine Share" value={machDesc} onChange={(e) => setMachDesc(e.target.value)} style={{ width: '100%', marginBottom: 0 }} required />
+              </div>
+
+              <div style={{ marginBottom: '0.8rem' }}>
+                <label className="input-label" style={{ fontSize: '0.8rem', fontWeight: 600 }}>Amount Payable by {selectedPartner} (₹) *</label>
+                <input type="number" step="any" className="input-field" placeholder="e.g. 500000" value={machAmount} onChange={(e) => setMachAmount(e.target.value)} style={{ width: '100%', fontWeight: 800, fontSize: '1.1rem', color: '#b91c1c', marginBottom: 0 }} required />
+              </div>
+
+              <div style={{ marginBottom: '0.9rem' }}>
+                <label className="input-label" style={{ fontSize: '0.8rem', fontWeight: 600 }}>Invoice / Machine Ref No (Optional)</label>
+                <input type="text" className="input-field" placeholder="e.g. Bill No / Machine Model..." value={machRef} onChange={(e) => setMachRef(e.target.value)} style={{ width: '100%', marginBottom: 0 }} />
+              </div>
+
+              {/* Live Impact Preview */}
+              <div style={{ padding: '0.65rem 0.85rem', background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '0.45rem', marginBottom: '1rem', fontSize: '0.78rem' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', color: '#475569' }}>
+                  <span>Current Balance Due:</span>
+                  <strong>₹ {summary.remainingBalance.toLocaleString('en-IN')}</strong>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', color: '#b91c1c', marginTop: '0.2rem' }}>
+                  <span>New Machine / Inv. Added:</span>
+                  <strong>+ ₹ {(Number(machAmount) || 0).toLocaleString('en-IN')}</strong>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', color: '#1e3a8a', borderTop: '1px solid #e2e8f0', paddingTop: '0.3rem', marginTop: '0.3rem', fontWeight: 800 }}>
+                  <span>Updated Balance Receivable:</span>
+                  <span>₹ {(summary.remainingBalance + (Number(machAmount) || 0)).toLocaleString('en-IN')}</span>
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+                <button type="button" className="btn btn-secondary" onClick={() => setShowMachineModal(false)}>Cancel</button>
+                <button type="submit" className="btn btn-primary" disabled={savingMachine}>{savingMachine ? 'Saving...' : 'Add to Receivable'}</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL 3: BULK PAST MONTHS QUICK ENTRY (COPY LEDGER HISTORY — NO %)        */}
+      {/* ========================================================================= */}
+      {showBulkModal && (
+        <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(15, 23, 42, 0.6)', backdropFilter: 'blur(3px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: '1rem' }}>
+          <div className="glass-card" style={{ width: '100%', maxWidth: '820px', maxHeight: '90vh', display: 'flex', flexDirection: 'column', padding: '1.35rem', background: '#ffffff', borderRadius: '0.75rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.4rem' }}>
+              <h3 style={{ fontSize: '1.12rem', fontWeight: 800, color: '#5b21b6', margin: 0, display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                <CalendarRange size={19} /> Bulk Past Months Entry (Copy / Register History)
+              </h3>
+              <button type="button" onClick={() => setShowBulkModal(false)} style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: '#64748b' }}>
+                <X size={18} />
+              </button>
+            </div>
+            <p style={{ fontSize: '0.78rem', color: '#64748b', margin: '0 0 0.85rem 0' }}>
+              Enter your past notebook month-by-month Profit, Loss, or Cash amounts directly for <strong>{selectedPartner}</strong>. All rows save in a single click.
+            </p>
+
+            <form onSubmit={handleSaveBulkPastMonths} style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden', flex: 1 }}>
+              <div style={{ overflowY: 'auto', border: '1px solid #e2e8f0', borderRadius: '0.4rem', marginBottom: '0.85rem' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+                  <thead style={{ position: 'sticky', top: 0, background: '#f8fafc', zIndex: 1 }}>
+                    <tr style={{ borderBottom: '1px solid #e2e8f0' }}>
+                      <th style={{ padding: '0.45rem 0.6rem', fontSize: '0.76rem', width: '20%' }}>Month</th>
+                      <th style={{ padding: '0.45rem 0.6rem', fontSize: '0.76rem', width: '28%' }}>Type</th>
+                      <th style={{ padding: '0.45rem 0.6rem', fontSize: '0.76rem', width: '22%' }}>Amount (₹)</th>
+                      <th style={{ padding: '0.45rem 0.6rem', fontSize: '0.76rem', width: '24%' }}>Note (Optional)</th>
+                      <th style={{ padding: '0.45rem 0.4rem', fontSize: '0.76rem', width: '6%' }}></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {bulkRows.map((r) => (
+                      <tr key={r.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                        <td style={{ padding: '0.4rem 0.5rem' }}>
+                          <input
+                            type="month"
+                            className="input-field"
+                            value={r.month}
+                            onChange={(e) => handleBulkRowChange(r.id, 'month', e.target.value)}
+                            style={{ width: '100%', marginBottom: 0, fontSize: '0.8rem', fontWeight: 700 }}
+                            required
+                          />
+                        </td>
+                        <td style={{ padding: '0.4rem 0.5rem' }}>
+                          <select
+                            className="input-field"
+                            value={r.type}
+                            onChange={(e) => handleBulkRowChange(r.id, 'type', e.target.value)}
+                            style={{ width: '100%', marginBottom: 0, fontSize: '0.78rem', fontWeight: 600 }}
+                          >
+                            <option value="pnl_profit">P&L Profit (- Reduces Due)</option>
+                            <option value="pnl_loss">P&L Loss (+ Adds Due)</option>
+                            <option value="cash_paid">Cash Paid (- Reduces Due)</option>
+                            <option value="investment_due">New Inv. Due (+ Adds Due)</option>
+                          </select>
+                        </td>
+                        <td style={{ padding: '0.4rem 0.5rem' }}>
+                          <input
+                            type="number"
+                            step="any"
+                            min="0"
+                            placeholder="0"
+                            className="input-field"
+                            value={r.amount}
+                            onChange={(e) => handleBulkRowChange(r.id, 'amount', e.target.value)}
+                            style={{ width: '100%', marginBottom: 0, fontSize: '0.84rem', fontWeight: 800, textAlign: 'right', color: r.type === 'pnl_loss' || r.type === 'investment_due' ? '#b91c1c' : '#15803d' }}
+                          />
+                        </td>
+                        <td style={{ padding: '0.4rem 0.5rem' }}>
+                          <input
+                            type="text"
+                            placeholder="Auto from month..."
+                            className="input-field"
+                            value={r.note}
+                            onChange={(e) => handleBulkRowChange(r.id, 'note', e.target.value)}
+                            style={{ width: '100%', marginBottom: 0, fontSize: '0.78rem' }}
+                          />
+                        </td>
+                        <td style={{ padding: '0.4rem 0.3rem', textAlign: 'center' }}>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveBulkRow(r.id)}
+                            disabled={bulkRows.length === 1}
+                            style={{ background: 'transparent', border: 'none', cursor: bulkRows.length === 1 ? 'not-allowed' : 'pointer', color: bulkRows.length === 1 ? '#cbd5e1' : '#ef4444' }}
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', marginBottom: '0.85rem' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={handleAddBulkNextMonthRow}
+                  style={{ fontSize: '0.78rem', padding: '0.35rem 0.75rem', display: 'flex', alignItems: 'center', gap: '0.3rem', fontWeight: 700 }}
+                >
+                  <Plus size={14} /> Add Next Month Row
+                </button>
+
+                <div style={{ fontSize: '0.78rem', background: '#f8fafc', padding: '0.45rem 0.75rem', borderRadius: '0.4rem', border: '1px solid #cbd5e1', display: 'flex', gap: '0.85rem', flexWrap: 'wrap' }}>
+                  <span>Adjusted (-): <strong style={{ color: '#15803d' }}>₹{bulkSummary.deductAdj.toLocaleString('en-IN')}</strong></span>
+                  <span>Added (+): <strong style={{ color: '#b91c1c' }}>₹{bulkSummary.addDue.toLocaleString('en-IN')}</strong></span>
+                  <span>Projected Balance: <strong style={{ color: '#1e3a8a' }}>₹{(summary.remainingBalance + bulkSummary.netChange).toLocaleString('en-IN')}</strong></span>
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+                <button type="button" className="btn btn-secondary" onClick={() => setShowBulkModal(false)}>Cancel</button>
+                <button type="submit" className="btn btn-primary" disabled={savingBulk || bulkSummary.validCount === 0} style={{ background: '#6d28d9', borderColor: '#6d28d9' }}>
+                  {savingBulk ? 'Saving...' : `Save ${bulkSummary.validCount} Month(s)`}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL 4: ADD / EDIT SINGLE ENTRY                                          */}
       {/* ========================================================================= */}
       {showEntryModal && (
         <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(15, 23, 42, 0.6)', backdropFilter: 'blur(3px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: '1rem' }}>
@@ -960,7 +1467,7 @@ const PartnerCapital = () => {
                 <select className="input-field" value={formType} onChange={(e) => setFormType(e.target.value)} style={{ width: '100%', marginBottom: 0, fontWeight: 600 }}>
                   <option value="cash_paid">Direct Cash / Bank Paid by Partner (- Reduces Balance)</option>
                   <option value="pnl_profit">Monthly P&L Profit Share Adjusted (- Reduces Balance)</option>
-                  <option value="investment_due">New Machinery / Investment Share Due (+ Adds to Due)</option>
+                  <option value="investment_due">New Machine / Investment Share Due (+ Adds to Due)</option>
                   <option value="pnl_loss">Monthly P&L Loss Share Added (+ Adds to Due)</option>
                   <option value="opening">Opening Balance Receivable (+ Adds to Due)</option>
                 </select>
@@ -973,7 +1480,7 @@ const PartnerCapital = () => {
 
               <div style={{ marginBottom: '0.85rem' }}>
                 <label className="input-label" style={{ fontSize: '0.8rem', fontWeight: 600 }}>Particulars / Description *</label>
-                <input type="text" className="input-field" placeholder="e.g. Oct 2026 P&L Adjusted, Cash Transfer, New Machine..." value={formDesc} onChange={(e) => setFormDesc(e.target.value)} style={{ width: '100%', marginBottom: 0 }} required />
+                <input type="text" className="input-field" placeholder="e.g. Cash Transfer, Adjustment..." value={formDesc} onChange={(e) => setFormDesc(e.target.value)} style={{ width: '100%', marginBottom: 0 }} required />
               </div>
 
               <div style={{ marginBottom: '1.15rem' }}>
@@ -991,7 +1498,7 @@ const PartnerCapital = () => {
       )}
 
       {/* ========================================================================= */}
-      {/* MODAL 3: CHANGE PIN                                                       */}
+      {/* MODAL 5: CHANGE PIN                                                       */}
       {/* ========================================================================= */}
       {showPinModal && (
         <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(15, 23, 42, 0.6)', backdropFilter: 'blur(3px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: '1rem' }}>
