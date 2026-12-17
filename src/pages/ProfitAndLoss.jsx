@@ -5,10 +5,54 @@ import {
   getPartnerLedger, 
   getSalaryPayments, 
   getPnlManualExpenses, 
-  updatePnlManualExpense,
+  savePnlMonthManualExpenses,
   postPnlShareToPartnerCapital
 } from '../lib/api';
-import { TrendingUp, TrendingDown, IndianRupee, Save, ArrowRight, CheckCircle2, CalendarDays } from 'lucide-react';
+import { TrendingUp, TrendingDown, IndianRupee, Save, ArrowRight, CheckCircle2, CalendarDays, Plus, Trash2, Settings2, Check } from 'lucide-react';
+
+const DEFAULT_MANUAL_EXPENSES = [
+  { name: 'RENT PANIPAT FACTORY', amount: 0 },
+  { name: 'RENT GANAUR FACTORY', amount: 0 },
+  { name: 'MALIK GST PAID EXP', amount: 0 },
+  { name: 'DKPT GST PAID EXP', amount: 0 },
+  { name: 'ELECTRICITY', amount: 0 }
+];
+
+const resolveManualItemsForMonth = (rows, monthStr) => {
+  if (!rows || rows.length === 0) {
+    return { items: DEFAULT_MANUAL_EXPENSES.map(i => ({ ...i })), savedForMonth: false };
+  }
+
+  if (monthStr) {
+    const prefix = `${monthStr}::`;
+    const monthRows = rows.filter(r => r.head_name && r.head_name.startsWith(prefix));
+    const hasMarker = monthRows.some(r => r.head_name === `${prefix}__SAVED__`);
+    if (hasMarker || monthRows.length > 0) {
+      const items = monthRows
+        .filter(r => r.head_name !== `${prefix}__SAVED__`)
+        .map(r => ({
+          name: r.head_name.slice(prefix.length),
+          amount: Number(r.amount) || 0
+        }));
+      return { items, savedForMonth: true };
+    }
+  }
+
+  const globalRows = rows.filter(r => r.head_name && !r.head_name.includes('::'));
+  if (globalRows.length > 0) {
+    return {
+      items: globalRows.map(r => ({ name: r.head_name, amount: Number(r.amount) || 0 })),
+      savedForMonth: false
+    };
+  }
+  return { items: DEFAULT_MANUAL_EXPENSES.map(i => ({ ...i })), savedForMonth: false };
+};
+
+const formatShortMonth = (monthStr) => {
+  if (!monthStr) return '';
+  const [y, m] = monthStr.split('-').map(Number);
+  return new Date(y, m - 1, 1).toLocaleString('en-IN', { month: 'short', year: 'numeric' });
+};
 
 const getMonthDateRange = (monthStr) => {
   if (!monthStr) return { start: '', end: '' };
@@ -53,6 +97,11 @@ const ProfitAndLoss = () => {
   }, []);
 
   const handleSelectMonth = (monthVal) => {
+    if (hasUnsavedChanges && monthVal !== selectedMonth) {
+      if (!window.confirm('You have unsaved expense updates for this period. Discard unsaved edits and switch period?')) {
+        return;
+      }
+    }
     if (!monthVal) {
       setSelectedMonth('');
       setStartDate('');
@@ -73,14 +122,15 @@ const ProfitAndLoss = () => {
   const [dkptSalary, setDkptSalary] = useState(0);
   const [malikSalary, setMalikSalary] = useState(0);
   
-  // Manual Expenses State
-  const [manualExpenses, setManualExpenses] = useState({
-    'RENT PANIPAT FACTORY': 0,
-    'RENT GANAUR FACTORY': 0,
-    'MALIK GST PAID EXP': 0,
-    'DKPT GST PAID EXP': 0,
-    'ELECTRICITY': 0
-  });
+  // Month-Scoped Manual Expenses State + Hidden Manage Mode
+  const [allManualDbRows, setAllManualDbRows] = useState([]);
+  const [manualItems, setManualItems] = useState(DEFAULT_MANUAL_EXPENSES);
+  const [isMonthSaved, setIsMonthSaved] = useState(false);
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  const [isManagingExpenses, setIsManagingExpenses] = useState(false);
+  const [newExpName, setNewExpName] = useState('');
+  const [newExpAmount, setNewExpAmount] = useState('');
+  const [saveMonthMsg, setSaveMonthMsg] = useState('');
 
   const fetchPnlData = async () => {
     try {
@@ -134,16 +184,13 @@ const ProfitAndLoss = () => {
       setDkptSalary(dkptSum);
       setMalikSalary(malikSum);
 
-      // Manual Expenses
-      if (manualData && manualData.length > 0) {
-        const manualMap = { ...manualExpenses };
-        manualData.forEach(item => {
-          if (manualMap[item.head_name] !== undefined) {
-            manualMap[item.head_name] = Number(item.amount) || 0;
-          }
-        });
-        setManualExpenses(manualMap);
-      }
+      // Month-Scoped Manual Expenses Resolution
+      const rawManual = manualData || [];
+      setAllManualDbRows(rawManual);
+      const resolved = resolveManualItemsForMonth(rawManual, selectedMonth);
+      setManualItems(resolved.items);
+      setIsMonthSaved(resolved.savedForMonth);
+      setHasUnsavedChanges(false);
 
     } catch (err) {
       console.error(err);
@@ -156,24 +203,68 @@ const ProfitAndLoss = () => {
   // Fetch once on mount and whenever date filters change (no duplicate fetch)
   useEffect(() => {
     setCapitalPostMsg('');
+    setSaveMonthMsg('');
     fetchPnlData();
   }, [startDate, endDate]);
 
-  const handleManualExpenseChange = (key, value) => {
-    setManualExpenses(prev => ({
-      ...prev,
-      [key]: value
-    }));
+  const handleManualAmountChange = (index, value) => {
+    setManualItems(prev => prev.map((item, idx) => (idx === index ? { ...item, amount: value } : item)));
+    setHasUnsavedChanges(true);
   };
 
-  const handleSaveManualExpense = async (key) => {
+  const handleAddNewExpenseHead = (e) => {
+    e.preventDefault();
+    const cleanName = newExpName.trim().toUpperCase();
+    if (!cleanName) {
+      alert('Please enter an expense head name.');
+      return;
+    }
+    if (manualItems.some(item => item.name.toUpperCase() === cleanName)) {
+      alert(`"${cleanName}" already exists in this period.`);
+      return;
+    }
+    setManualItems(prev => [...prev, { name: cleanName, amount: Number(newExpAmount) || 0 }]);
+    setNewExpName('');
+    setNewExpAmount('');
+    setHasUnsavedChanges(true);
+  };
+
+  const handleRemoveManualExpense = (index) => {
+    const target = manualItems[index];
+    if (!target) return;
+    if (!window.confirm(`Remove "${target.name}" from ${selectedMonth ? formatShortMonth(selectedMonth) : 'Default Template'}?`)) {
+      return;
+    }
+    setManualItems(prev => prev.filter((_, idx) => idx !== index));
+    setHasUnsavedChanges(true);
+  };
+
+  const handleSaveMonthSheet = async () => {
     try {
       setSavingManual(true);
-      await updatePnlManualExpense(key, Number(manualExpenses[key]) || 0);
-      // alert(`Saved ${key}`);
+      const savedRows = await savePnlMonthManualExpenses(selectedMonth || '', manualItems);
+
+      // Update local cache cleanly without extra Supabase read egress
+      setAllManualDbRows(prev => {
+        if (selectedMonth) {
+          const prefix = `${selectedMonth}::`;
+          return [...prev.filter(r => !r.head_name?.startsWith(prefix)), ...savedRows];
+        }
+        return [...prev.filter(r => r.head_name?.includes('::')), ...savedRows];
+      });
+
+      setHasUnsavedChanges(false);
+      if (selectedMonth) setIsMonthSaved(true);
+      setIsManagingExpenses(false);
+      setSaveMonthMsg(
+        selectedMonth
+          ? `Saved all updates exclusively for ${formatShortMonth(selectedMonth)}!`
+          : 'Saved default manual expenses template!'
+      );
+      setTimeout(() => setSaveMonthMsg(''), 4000);
     } catch (err) {
       console.error(err);
-      alert(`Failed to save ${key}`);
+      alert('Failed to save monthly expenses: ' + (err.message || 'Error'));
     } finally {
       setSavingManual(false);
     }
@@ -183,7 +274,7 @@ const ProfitAndLoss = () => {
   const totalIncome = receipts.reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
   
   const totalPurchases = purchases.reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
-  const totalManual = Object.values(manualExpenses).reduce((sum, val) => sum + (Number(val) || 0), 0);
+  const totalManual = manualItems.reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
   const totalExpenses = totalPurchases + totalManual + dkptSalary + malikSalary + anilExpenses + karambirExpenses;
   
   const netProfit = totalIncome - totalExpenses;
@@ -300,9 +391,71 @@ const ProfitAndLoss = () => {
               </button>
             )}
           </div>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={handleSaveMonthSheet}
+            disabled={savingManual}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '0.38rem',
+              fontSize: '0.82rem',
+              padding: '0.45rem 0.9rem',
+              fontWeight: 700,
+              background: hasUnsavedChanges ? '#16a34a' : (selectedMonth && !isMonthSaved ? '#2563eb' : '#475569'),
+              borderColor: hasUnsavedChanges ? '#16a34a' : (selectedMonth && !isMonthSaved ? '#2563eb' : '#475569')
+            }}
+            title="Save all manual expense updates exclusively for the active month"
+          >
+            <Save size={15} />
+            <span>
+              {savingManual
+                ? 'Saving...'
+                : (selectedMonth ? `Save ${formatShortMonth(selectedMonth)}` : 'Save Default Template')}
+              {hasUnsavedChanges ? ' *' : ''}
+            </span>
+          </button>
           <button className="btn btn-secondary" onClick={fetchPnlData}>Refresh Data</button>
         </div>
       </header>
+
+      {/* Save / Status Feedback Banner */}
+      {(saveMonthMsg || hasUnsavedChanges) && (
+        <div
+          className="glass-card no-print"
+          style={{
+            padding: '0.55rem 1rem',
+            marginBottom: '0.85rem',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: '0.75rem',
+            background: saveMonthMsg ? '#dcfce7' : '#fef3c7',
+            border: `1px solid ${saveMonthMsg ? '#86efac' : '#fde047'}`,
+            color: saveMonthMsg ? '#166534' : '#92400e',
+            fontSize: '0.82rem',
+            fontWeight: 600
+          }}
+        >
+          <span>
+            {saveMonthMsg
+              ? `✓ ${saveMonthMsg}`
+              : `Unsaved changes for ${selectedMonth ? formatShortMonth(selectedMonth) : 'Default Template'}. Click "Save ${selectedMonth ? formatShortMonth(selectedMonth) : 'Default Template'}" above to save for this month only.`}
+          </span>
+          {hasUnsavedChanges && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={handleSaveMonthSheet}
+              disabled={savingManual}
+              style={{ fontSize: '0.75rem', padding: '0.25rem 0.65rem', background: '#16a34a', borderColor: '#16a34a' }}
+            >
+              Save Now
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Single-Click Quick Month Selector Bar */}
       <div className="glass-card" style={{ padding: '0.65rem 1rem', marginBottom: '1.25rem', display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
@@ -393,39 +546,107 @@ const ProfitAndLoss = () => {
             <TrendingDown size={20} /> Expenses
           </h2>
           
-          {/* Manual Fixed Expenses */}
+          {/* Manual Fixed Expenses (Clean by Default; Add/Remove Hidden Inside Manage Mode) */}
           <div style={{ marginBottom: '1.5rem' }}>
-            <h3 style={{ fontSize: '1rem', color: 'var(--text-secondary)', marginBottom: '0.5rem', borderBottom: '1px solid var(--border-color)', paddingBottom: '0.25rem' }}>Fixed & Manual Expenses</h3>
-            
-            {Object.keys(manualExpenses).map(key => {
-              // We show inputs for all manual expenses so they can edit them, even if 0.
-              // If requirement strictly says "hide if 0", then we couldn't edit them. We'll show them.
-              return (
-                <div key={key} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.3rem 0' }}>
-                  <span style={{ fontSize: '0.875rem' }}>{key}</span>
-                  <div style={{ display: 'flex', gap: '0.5rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem', borderBottom: '1px solid var(--border-color)', paddingBottom: '0.3rem' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                <h3 style={{ fontSize: '1rem', color: 'var(--text-secondary)', margin: 0 }}>Fixed & Manual Expenses</h3>
+                {selectedMonth && (
+                  <span style={{ fontSize: '0.68rem', padding: '0.1rem 0.45rem', borderRadius: '1rem', background: isMonthSaved ? '#dcfce7' : '#f1f5f9', color: isMonthSaved ? '#15803d' : '#64748b', fontWeight: 700 }}>
+                    {isMonthSaved ? `${formatShortMonth(selectedMonth)} Saved` : 'Default'}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                className="no-print"
+                onClick={() => setIsManagingExpenses(prev => !prev)}
+                style={{
+                  fontSize: '0.72rem',
+                  padding: '0.2rem 0.55rem',
+                  borderRadius: '0.35rem',
+                  border: '1px solid var(--border-color)',
+                  background: isManagingExpenses ? '#1e40af' : 'transparent',
+                  color: isManagingExpenses ? '#ffffff' : 'var(--text-secondary)',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '0.3rem'
+                }}
+                title="Add or remove fixed expense heads"
+              >
+                {isManagingExpenses ? <><Check size={12} /> Done</> : <><Settings2 size={12} /> Manage</>}
+              </button>
+            </div>
+
+            {/* Hidden Add New Expense Bar (Visible ONLY when Manage is toggled ON) */}
+            {isManagingExpenses && (
+              <form
+                onSubmit={handleAddNewExpenseHead}
+                className="no-print"
+                style={{ display: 'flex', gap: '0.4rem', alignItems: 'center', padding: '0.5rem', background: '#f8fafc', border: '1px dashed #94a3b8', borderRadius: '0.4rem', marginBottom: '0.6rem', flexWrap: 'wrap' }}
+              >
+                <input
+                  type="text"
+                  placeholder="New Expense Name (e.g. DIESEL)..."
+                  value={newExpName}
+                  onChange={(e) => setNewExpName(e.target.value)}
+                  className="input-field"
+                  style={{ flex: '2 1 150px', marginBottom: 0, padding: '0.28rem 0.5rem', fontSize: '0.8rem' }}
+                />
+                <input
+                  type="number"
+                  step="any"
+                  placeholder="Amount (₹)"
+                  value={newExpAmount}
+                  onChange={(e) => setNewExpAmount(e.target.value)}
+                  className="input-field"
+                  style={{ flex: '1 1 90px', marginBottom: 0, padding: '0.28rem 0.5rem', fontSize: '0.8rem', textAlign: 'right' }}
+                />
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  style={{ padding: '0.3rem 0.65rem', fontSize: '0.78rem', display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}
+                >
+                  <Plus size={13} /> Add
+                </button>
+              </form>
+            )}
+
+            {manualItems.length === 0 ? (
+              <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', padding: '0.35rem 0' }}>
+                No manual expenses for this period.
+              </div>
+            ) : (
+              manualItems.map((item, idx) => (
+                <div key={item.name} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.28rem 0' }}>
+                  <span style={{ fontSize: '0.875rem' }}>{item.name}</span>
+                  <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center' }}>
                     <input 
                       type="number" 
+                      step="any"
                       className="input-field" 
-                      style={{ padding: '0.2rem', width: '100px', textAlign: 'right' }} 
-                      value={manualExpenses[key] === 0 ? '' : manualExpenses[key]}
+                      style={{ padding: '0.2rem 0.4rem', width: '110px', textAlign: 'right', marginBottom: 0, fontWeight: 600 }} 
+                      value={item.amount === 0 || item.amount === '' ? '' : item.amount}
                       placeholder="0"
-                      onChange={(e) => handleManualExpenseChange(key, e.target.value)}
-                      onBlur={() => handleSaveManualExpense(key)}
+                      onChange={(e) => handleManualAmountChange(idx, e.target.value)}
                     />
-                    <button 
-                      className="btn btn-secondary" 
-                      style={{ padding: '0.2rem 0.5rem' }} 
-                      onClick={() => handleSaveManualExpense(key)}
-                      disabled={savingManual}
-                      title="Save"
-                    >
-                      <Save size={14} />
-                    </button>
+                    {isManagingExpenses && (
+                      <button
+                        type="button"
+                        className="no-print"
+                        onClick={() => handleRemoveManualExpense(idx)}
+                        style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: '#ef4444', padding: '0.2rem' }}
+                        title={`Remove ${item.name}`}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    )}
                   </div>
                 </div>
-              );
-            })}
+              ))
+            )}
           </div>
 
           {/* Auto Salaries & Partners */}

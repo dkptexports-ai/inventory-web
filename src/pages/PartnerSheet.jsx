@@ -47,6 +47,13 @@ const formatDate = (dateStr) => {
   return `${String(d.getDate()).padStart(2, '0')}-${String(d.getMonth() + 1).padStart(2, '0')}-${d.getFullYear()}`;
 };
 
+// Format YYYY-MM -> Short Month Name Year (e.g. Oct 2026)
+const formatShortMonth = (mStr) => {
+  if (!mStr) return '';
+  const [y, m] = mStr.split('-').map(Number);
+  return new Date(y, m - 1, 1).toLocaleString('en-IN', { month: 'short', year: 'numeric' });
+};
+
 // Format YYYY-MM -> Month Name Year (e.g. October 2026)
 const formatMonthName = (mStr) => {
   if (!mStr) return '';
@@ -163,7 +170,7 @@ const PartnerSheet = () => {
       setError(null);
 
       const [ledgerData, adjData] = await Promise.all([
-        getPartnerLedger(partner),
+        getPartnerLedger(partner, { columns: 'id, date, description, expense, receipt, settlement_month' }),
         getAllPartnerMonthlyAdjustments(partner)
       ]);
 
@@ -195,9 +202,10 @@ const PartnerSheet = () => {
     const now = new Date();
     const currM = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
     set.add(currM);
+    if (activeViewMonth) set.add(activeViewMonth);
 
     return Array.from(set).sort().reverse();
-  }, [rawLedgerEntries, rawAdjustments]);
+  }, [rawLedgerEntries, rawAdjustments, activeViewMonth]);
 
   // Compute unified month-by-month scorecards (B/F only if explicitly carried forward from previous month's C/F)
   const monthlyScorecards = useMemo(() => {
@@ -713,6 +721,65 @@ const PartnerSheet = () => {
 
       {!loading && selectedPartner && (
         <>
+          {/* ========================================================================= */}
+          {/* 1-CLICK QUICK MONTH SWITCHER BAR                                          */}
+          {/* ========================================================================= */}
+          <div className="glass-card no-print" style={{ marginBottom: '1.15rem', padding: '0.65rem 1rem', background: '#ffffff', border: '1px solid #cbd5e1', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.65rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+              <span style={{ fontSize: '0.78rem', fontWeight: 700, color: '#475569', display: 'flex', alignItems: 'center', gap: '0.3rem', marginRight: '0.2rem' }}>
+                <CalendarDays size={15} style={{ color: '#2563eb' }} /> Period View:
+              </span>
+              <button
+                type="button"
+                onClick={() => setActiveViewMonth(null)}
+                style={{
+                  fontSize: '0.76rem',
+                  padding: '0.3rem 0.7rem',
+                  borderRadius: '0.38rem',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  border: activeViewMonth === null ? '1px solid #1e40af' : '1px solid #cbd5e1',
+                  background: activeViewMonth === null ? '#1e40af' : '#f8fafc',
+                  color: activeViewMonth === null ? '#ffffff' : '#334155'
+                }}
+              >
+                All Months (Overview)
+              </button>
+              {availableMonths.map(m => {
+                const isActive = activeViewMonth === m;
+                return (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setActiveViewMonth(m)}
+                    style={{
+                      fontSize: '0.76rem',
+                      padding: '0.3rem 0.7rem',
+                      borderRadius: '0.38rem',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      border: isActive ? '1px solid #2563eb' : '1px solid #cbd5e1',
+                      background: isActive ? '#2563eb' : '#ffffff',
+                      color: isActive ? '#ffffff' : '#334155'
+                    }}
+                  >
+                    {formatShortMonth(m)}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+              <label style={{ fontSize: '0.75rem', fontWeight: 600, color: '#64748b' }}>Jump to Month:</label>
+              <input
+                type="month"
+                value={activeViewMonth || ''}
+                onChange={(e) => setActiveViewMonth(e.target.value || null)}
+                style={{ fontSize: '0.76rem', padding: '0.25rem 0.45rem', borderRadius: '0.35rem', border: '1px solid #cbd5e1', fontWeight: 700, color: '#1e3a8a' }}
+              />
+            </div>
+          </div>
+
           {/* ========================================================================= */}
           {/* LEVEL 1: EXECUTIVE MASTER MONTHLY SCORECARD                              */}
           {/* ========================================================================= */}

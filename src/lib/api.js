@@ -759,9 +759,11 @@ export async function deletePurchaseRegisterEntry(id) {
   return true;
 }
 
-// P&L Manual Expenses
+// P&L Manual Expenses (Schema unchanged: month-scoped via "YYYY-MM::HEAD_NAME" keys)
 export async function getPnlManualExpenses() {
-  const { data, error } = await supabase.from('pnl_manual_expenses').select('*');
+  const { data, error } = await supabase
+    .from('pnl_manual_expenses')
+    .select('head_name, amount');
   if (error) throw error;
   return data;
 }
@@ -771,6 +773,61 @@ export async function updatePnlManualExpense(head_name, amount) {
     .upsert({ head_name, amount, updated_at: new Date().toISOString() });
   if (error) throw error;
   return true;
+}
+
+export async function savePnlMonthManualExpenses(monthStr, items) {
+  const now = new Date().toISOString();
+  const cleanItems = (items || [])
+    .filter(item => item.name && String(item.name).trim() !== '' && item.name !== '__SAVED__')
+    .map(item => ({
+      name: String(item.name).trim().toUpperCase(),
+      amount: Number(item.amount) || 0
+    }));
+
+  if (monthStr) {
+    // Delete only this month's saved keys; leave all other months & global defaults untouched
+    const { error: delError } = await supabase
+      .from('pnl_manual_expenses')
+      .delete()
+      .ilike('head_name', `${monthStr}::%`);
+    if (delError) throw delError;
+
+    const payload = [
+      { head_name: `${monthStr}::__SAVED__`, amount: 1, updated_at: now },
+      ...cleanItems.map(item => ({
+        head_name: `${monthStr}::${item.name}`,
+        amount: item.amount,
+        updated_at: now
+      }))
+    ];
+
+    const { error: insError } = await supabase
+      .from('pnl_manual_expenses')
+      .insert(payload);
+    if (insError) throw insError;
+    return payload;
+  }
+
+  // Global default template save (only legacy keys without '::')
+  const { error: delGlobalErr } = await supabase
+    .from('pnl_manual_expenses')
+    .delete()
+    .not('head_name', 'ilike', '%::%');
+  if (delGlobalErr) throw delGlobalErr;
+
+  if (cleanItems.length > 0) {
+    const globalPayload = cleanItems.map(item => ({
+      head_name: item.name,
+      amount: item.amount,
+      updated_at: now
+    }));
+    const { error: insGlobalErr } = await supabase
+      .from('pnl_manual_expenses')
+      .insert(globalPayload);
+    if (insGlobalErr) throw insGlobalErr;
+    return globalPayload;
+  }
+  return [];
 }
 
 // Employee Sequences

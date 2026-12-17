@@ -29,6 +29,8 @@ import {
   KeyRound,
   User,
   CalendarRange,
+  CalendarDays,
+  ChevronRight,
   Wrench,
   Search
 } from 'lucide-react';
@@ -59,6 +61,12 @@ const formatMonthLabel = (ym) => {
   if (!ym || !ym.includes('-')) return '';
   const [y, m] = ym.split('-').map(Number);
   return new Date(y, m - 1, 1).toLocaleString('en-IN', { month: 'short', year: 'numeric' });
+};
+
+const formatFullMonthLabel = (ym) => {
+  if (!ym || !ym.includes('-')) return '';
+  const [y, m] = ym.split('-').map(Number);
+  return new Date(y, m - 1, 1).toLocaleString('en-IN', { month: 'long', year: 'numeric' });
 };
 
 const ENTRY_TYPE_META = {
@@ -130,7 +138,9 @@ const PartnerCapital = () => {
   const [loading, setLoading] = useState(true);
   const [statusMsg, setStatusMsg] = useState('');
 
-  // Passbook Filter & Search
+  // Period Viewing & Passbook Filter / Search
+  // 'ALL' = Full Passbook, 'SUMMARY' = Month-by-Month Summary, 'YYYY-MM' = Specific Month Statement
+  const [activePeriod, setActivePeriod] = useState('ALL');
   const [filterType, setFilterType] = useState('all'); // 'all' | 'due' | 'pnl' | 'cash'
   const [searchText, setSearchText] = useState('');
 
@@ -329,9 +339,85 @@ const PartnerCapital = () => {
     };
   }, [entries]);
 
-  // Filtered rows for display
+  // Distinct months + chronological Month-by-Month Summary (0 extra DB queries)
+  const { availableMonths, monthlySummaries, activeMonthData } = useMemo(() => {
+    const mSet = new Set();
+    passbookRows.forEach((r) => {
+      if (r.entry_date) mSet.add(String(r.entry_date).slice(0, 7));
+    });
+    const now = new Date();
+    mSet.add(`${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`);
+    if (activePeriod !== 'ALL' && activePeriod !== 'SUMMARY' && activePeriod.includes('-')) {
+      mSet.add(activePeriod);
+    }
+
+    const ascMonths = Array.from(mSet).sort(); // oldest -> newest
+    const descMonths = [...ascMonths].reverse();
+
+    let runningBf = 0;
+    const ascSummaries = ascMonths.map((ym) => {
+      const mRows = passbookRows.filter(r => r.entry_date && r.entry_date.startsWith(ym));
+      const openingBf = runningBf;
+      let addedDue = 0;
+      let adjusted = 0;
+      mRows.forEach(r => {
+        if (r.isDue) addedDue += r.amount;
+        else adjusted += r.amount;
+      });
+      const closingBalance = openingBf + addedDue - adjusted;
+      runningBf = closingBalance;
+
+      return {
+        month: ym,
+        label: formatFullMonthLabel(ym),
+        shortLabel: formatMonthLabel(ym),
+        openingBf,
+        addedDue,
+        adjusted,
+        closingBalance,
+        count: mRows.length
+      };
+    });
+
+    let selectedData = null;
+    if (activePeriod !== 'ALL' && activePeriod !== 'SUMMARY' && activePeriod.includes('-')) {
+      let openBf = 0;
+      let mAdded = 0;
+      let mAdj = 0;
+      const mRows = [];
+      passbookRows.forEach((r) => {
+        const rm = String(r.entry_date || '').slice(0, 7);
+        if (rm < activePeriod) {
+          openBf += r.isDue ? r.amount : -r.amount;
+        } else if (rm === activePeriod) {
+          mRows.push(r);
+          if (r.isDue) mAdded += r.amount;
+          else mAdj += r.amount;
+        }
+      });
+      selectedData = {
+        month: activePeriod,
+        label: formatFullMonthLabel(activePeriod),
+        shortLabel: formatMonthLabel(activePeriod),
+        openingBf: openBf,
+        addedDue: mAdded,
+        adjusted: mAdj,
+        closingBalance: openBf + mAdded - mAdj,
+        rows: mRows
+      };
+    }
+
+    return {
+      availableMonths: descMonths,
+      monthlySummaries: [...ascSummaries].reverse(),
+      activeMonthData: selectedData
+    };
+  }, [passbookRows, activePeriod]);
+
+  // Filtered rows for display (respects ALL vs specific YYYY-MM month)
   const filteredRows = useMemo(() => {
-    return passbookRows.filter((row) => {
+    const baseList = activeMonthData ? activeMonthData.rows : passbookRows;
+    return baseList.filter((row) => {
       if (filterType === 'due' && !row.isDue) return false;
       if (filterType === 'pnl' && row.entry_type !== 'pnl_profit' && row.entry_type !== 'pnl_loss' && row.entry_type !== 'profit_retained') {
         return false;
@@ -349,7 +435,7 @@ const PartnerCapital = () => {
       }
       return true;
     });
-  }, [passbookRows, filterType, searchText]);
+  }, [passbookRows, activeMonthData, filterType, searchText]);
 
   // 1. Opening Balance Save
   const handleOpenOpeningModal = () => {
@@ -659,21 +745,70 @@ const PartnerCapital = () => {
     }
   };
 
-  // Excel Export
+  // Excel Export (Respects Active Period: All Months, Summary, or Selected Month)
   const exportToExcel = () => {
+    const safePartner = selectedPartner.replace(/\s+/g, '_');
+
+    if (activePeriod === 'SUMMARY') {
+      const wsData = [
+        ['DKPT EXPORTS PVT LTD'],
+        [`Partner Capital Month-by-Month Summary - ${selectedPartner}`],
+        [`Generated On: ${new Date().toLocaleDateString('en-IN')} ${new Date().toLocaleTimeString('en-IN')}`],
+        [],
+        ['Settlement Period', 'Opening Balance B/F (₹)', 'Added Due (+ ₹)', 'Adjusted / Paid (- ₹)', 'Closing Balance Due (₹)', 'Entries']
+      ];
+      monthlySummaries.forEach((ms) => {
+        wsData.push([ms.label, ms.openingBf, ms.addedDue, ms.adjusted, ms.closingBalance, ms.count]);
+      });
+      wsData.push([]);
+      wsData.push(['Overall Totals', 0, summary.totalDue, summary.totalAdjusted, summary.remainingBalance, passbookRows.length]);
+      wsData.push([]);
+      wsData.push([`Partner: ${selectedPartner}`, '', '', 'Authorized Signatory: RAJIV PAL (For DKPT EXPORTS PVT LTD)']);
+
+      const ws = XLSX.utils.aoa_to_sheet(wsData);
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'Monthly Summary');
+      XLSX.writeFile(wb, `DKPT_EXPORTS_${safePartner}_Capital_Monthly_Summary.xlsx`);
+      return;
+    }
+
+    const periodTitle = activeMonthData ? activeMonthData.label : 'All Months (Full Passbook)';
     const wsData = [
       ['DKPT EXPORTS PVT LTD'],
       [`Partner Capital Account Statement - ${selectedPartner}`],
+      [`Period: ${periodTitle}`],
       [`Generated On: ${new Date().toLocaleDateString('en-IN')} ${new Date().toLocaleTimeString('en-IN')}`],
       [],
-      ['Total Investment Share Due (₹)', summary.totalDue],
-      ['Total Adjusted via P&L & Cash (₹)', summary.totalAdjusted],
-      ['Net Balance Still Receivable (₹)', summary.remainingBalance],
+      ...(activeMonthData
+        ? [
+            ['Opening Balance B/F (₹)', activeMonthData.openingBf],
+            [`Added Due in ${activeMonthData.shortLabel} (₹)`, activeMonthData.addedDue],
+            [`Adjusted / Paid in ${activeMonthData.shortLabel} (₹)`, activeMonthData.adjusted],
+            [`Closing Balance Receivable (₹)`, activeMonthData.closingBalance]
+          ]
+        : [
+            ['Total Investment Share Due (₹)', summary.totalDue],
+            ['Total Adjusted via P&L & Cash (₹)', summary.totalAdjusted],
+            ['Net Balance Still Receivable (₹)', summary.remainingBalance]
+          ]),
       [],
       ['Date', 'Category', 'Particulars / Period', 'Ref', 'Receivable (+ ₹)', 'Adjusted / Paid (- ₹)', 'Remaining Balance (₹)']
     ];
 
-    passbookRows.forEach((row) => {
+    if (activeMonthData) {
+      wsData.push([
+        `01-${activeMonthData.month.slice(5, 7)}-${activeMonthData.month.slice(0, 4)}`,
+        'B/F',
+        `Opening Balance Brought Forward (Prior Months)`,
+        '-',
+        0,
+        0,
+        activeMonthData.openingBf
+      ]);
+    }
+
+    const exportList = activeMonthData ? activeMonthData.rows : passbookRows;
+    exportList.forEach((row) => {
       wsData.push([
         formatDate(row.entry_date),
         ENTRY_TYPE_META[row.entry_type]?.short || row.entry_type,
@@ -691,14 +826,15 @@ const PartnerCapital = () => {
     const ws = XLSX.utils.aoa_to_sheet(wsData);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Partner Capital');
-    const safePartner = selectedPartner.replace(/\s+/g, '_');
-    XLSX.writeFile(wb, `DKPT_EXPORTS_${safePartner}_Capital_Statement.xlsx`);
+    const suffix = activeMonthData ? activeMonthData.month : 'Full_Passbook';
+    XLSX.writeFile(wb, `DKPT_EXPORTS_${safePartner}_Capital_${suffix}.xlsx`);
   };
 
   const handlePrintOrPDF = () => {
     const orig = document.title;
     const safePartner = selectedPartner.replace(/\s+/g, '_');
-    document.title = `DKPT_EXPORTS_${safePartner}_Capital_Statement`;
+    const suffix = activeMonthData ? activeMonthData.month : (activePeriod === 'SUMMARY' ? 'Monthly_Summary' : 'Full_Passbook');
+    document.title = `DKPT_EXPORTS_${safePartner}_Capital_${suffix}`;
     window.print();
     setTimeout(() => { document.title = orig; }, 1500);
   };
@@ -789,7 +925,7 @@ const PartnerCapital = () => {
               Partner Capital Account Statement
             </h2>
             <p style={{ fontSize: '0.82rem', color: '#475569', margin: '0.2rem 0 0 0' }}>
-              Partner Name: <strong>{selectedPartner}</strong>
+              Partner: <strong>{selectedPartner}</strong> &nbsp;|&nbsp; Period: <strong>{activeMonthData ? activeMonthData.label : (activePeriod === 'SUMMARY' ? 'Month-by-Month Summary' : 'Full Passbook (All Months)')}</strong>
             </p>
           </div>
           <div style={{ textAlign: 'right', fontSize: '0.76rem', color: '#64748b' }}>
@@ -961,89 +1097,290 @@ const PartnerCapital = () => {
       )}
 
       {/* ========================================================================= */}
-      {/* 3 SIMPLE SUMMARY CARDS WITH CLEAN SUB-BREAKDOWN                           */}
+      {/* 1-CLICK MONTH-WISE VIEW & PASSBOOK SWITCHER BAR                           */}
       {/* ========================================================================= */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(270px, 1fr))', gap: '1rem', marginBottom: '1.25rem' }}>
-        {/* Card 1 */}
-        <div className="glass-card" style={{ padding: '1.15rem', background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '0.75rem' }}>
-          <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#64748b', textTransform: 'uppercase' }}>
-            1. Total Investment Share Due
+      <div className="glass-card no-print" style={{ marginBottom: '1.15rem', padding: '0.65rem 1rem', background: '#ffffff', border: '1px solid #cbd5e1', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+          <span style={{ fontSize: '0.78rem', fontWeight: 700, color: '#475569', display: 'flex', alignItems: 'center', gap: '0.3rem', marginRight: '0.15rem' }}>
+            <CalendarDays size={15} style={{ color: '#2563eb' }} /> View:
           </span>
-          <div style={{ fontSize: '1.65rem', fontWeight: 900, color: '#1e3a8a', marginTop: '0.3rem' }}>
-            ₹ {summary.totalDue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
-          </div>
-          <div style={{ fontSize: '0.73rem', color: '#475569', marginTop: '0.35rem', display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
-            <span>Opening: <strong>₹{summary.openingTotal.toLocaleString('en-IN')}</strong></span>
-            <span>| Machines: <strong>₹{summary.machineAddedTotal.toLocaleString('en-IN')}</strong></span>
-            {summary.lossAddedTotal > 0 && (
-              <span style={{ color: '#b91c1c' }}>| Loss: <strong>₹{summary.lossAddedTotal.toLocaleString('en-IN')}</strong></span>
-            )}
-          </div>
+          <button
+            type="button"
+            onClick={() => setActivePeriod('ALL')}
+            style={{
+              fontSize: '0.75rem',
+              padding: '0.28rem 0.65rem',
+              borderRadius: '0.38rem',
+              fontWeight: 700,
+              cursor: 'pointer',
+              border: activePeriod === 'ALL' ? '1px solid #1e40af' : '1px solid #cbd5e1',
+              background: activePeriod === 'ALL' ? '#1e40af' : '#f8fafc',
+              color: activePeriod === 'ALL' ? '#ffffff' : '#334155'
+            }}
+          >
+            Full Passbook
+          </button>
+          <button
+            type="button"
+            onClick={() => setActivePeriod('SUMMARY')}
+            style={{
+              fontSize: '0.75rem',
+              padding: '0.28rem 0.65rem',
+              borderRadius: '0.38rem',
+              fontWeight: 700,
+              cursor: 'pointer',
+              border: activePeriod === 'SUMMARY' ? '1px solid #6d28d9' : '1px solid #cbd5e1',
+              background: activePeriod === 'SUMMARY' ? '#6d28d9' : '#f5f3ff',
+              color: activePeriod === 'SUMMARY' ? '#ffffff' : '#5b21b6'
+            }}
+          >
+            Month-by-Month Summary
+          </button>
+          {availableMonths.map(m => {
+            const isActive = activePeriod === m;
+            return (
+              <button
+                key={m}
+                type="button"
+                onClick={() => setActivePeriod(m)}
+                style={{
+                  fontSize: '0.75rem',
+                  padding: '0.28rem 0.65rem',
+                  borderRadius: '0.38rem',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  border: isActive ? '1px solid #2563eb' : '1px solid #cbd5e1',
+                  background: isActive ? '#2563eb' : '#ffffff',
+                  color: isActive ? '#ffffff' : '#334155'
+                }}
+              >
+                {formatMonthLabel(m)}
+              </button>
+            );
+          })}
         </div>
 
-        {/* Card 2 */}
-        <div className="glass-card" style={{ padding: '1.15rem', background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '0.75rem' }}>
-          <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#15803d', textTransform: 'uppercase' }}>
-            2. Total Adjusted (P&L Profit + Cash)
-          </span>
-          <div style={{ fontSize: '1.65rem', fontWeight: 900, color: '#15803d', marginTop: '0.3rem' }}>
-            ₹ {summary.totalAdjusted.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
-          </div>
-          <div style={{ fontSize: '0.73rem', color: '#166534', marginTop: '0.35rem', display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
-            <span>P&L Profit: <strong>₹{summary.pnlProfitAdjustedTotal.toLocaleString('en-IN')}</strong></span>
-            <span>| Cash Paid: <strong>₹{summary.cashPaidTotal.toLocaleString('en-IN')}</strong></span>
-          </div>
-        </div>
-
-        {/* Card 3 */}
-        <div
-          className="glass-card"
-          style={{
-            padding: '1.15rem',
-            background: summary.remainingBalance > 0 ? '#fff1f2' : '#f0fdf4',
-            border: `2px solid ${summary.remainingBalance > 0 ? '#f43f5e' : '#22c55e'}`,
-            borderRadius: '0.75rem'
-          }}
-        >
-          <span style={{ fontSize: '0.75rem', fontWeight: 800, color: summary.remainingBalance > 0 ? '#e11d48' : '#15803d', textTransform: 'uppercase' }}>
-            {summary.remainingBalance > 0
-              ? '3. Balance Still Receivable (Due)'
-              : (summary.remainingBalance === 0 ? '3. Fully Settled (Nil Balance)' : '3. Excess Recovered / Credit')}
-          </span>
-          <div style={{ fontSize: '1.65rem', fontWeight: 900, color: summary.remainingBalance > 0 ? '#e11d48' : '#15803d', marginTop: '0.3rem' }}>
-            ₹ {Math.abs(summary.remainingBalance).toLocaleString('en-IN', { maximumFractionDigits: 2 })}
-          </div>
-          <div style={{ marginTop: '0.4rem' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.72rem', fontWeight: 700, color: '#475569', marginBottom: '0.2rem' }}>
-              <span>Recovery: {summary.progressPct.toFixed(1)}%</span>
-              {summary.estMonthsLeft > 0 && (
-                <span style={{ color: '#1e40af' }}>~{summary.estMonthsLeft} mo left @ avg ₹{Math.round(summary.avgRecovery).toLocaleString('en-IN')}</span>
-              )}
-            </div>
-            <div style={{ width: '100%', height: '7px', background: '#e2e8f0', borderRadius: '1rem', overflow: 'hidden' }}>
-              <div style={{ width: `${summary.progressPct}%`, height: '100%', background: summary.remainingBalance <= 0 ? '#16a34a' : '#2563eb' }} />
-            </div>
-          </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+          <label style={{ fontSize: '0.74rem', fontWeight: 600, color: '#64748b' }}>Jump to Month:</label>
+          <input
+            type="month"
+            value={activePeriod !== 'ALL' && activePeriod !== 'SUMMARY' ? activePeriod : ''}
+            onChange={(e) => setActivePeriod(e.target.value || 'ALL')}
+            style={{ fontSize: '0.75rem', padding: '0.24rem 0.45rem', borderRadius: '0.35rem', border: '1px solid #cbd5e1', fontWeight: 700, color: '#1e3a8a' }}
+          />
         </div>
       </div>
 
       {/* ========================================================================= */}
-      {/* SIMPLE PASSBOOK TABLE WITH QUICK FILTER PILLS                             */}
+      {/* 3 SIMPLE SUMMARY CARDS (CONTEXT-AWARE: OVERALL OR SELECTED MONTH)         */}
       {/* ========================================================================= */}
+      {activeMonthData ? (
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(270px, 1fr))', gap: '1rem', marginBottom: '1.25rem' }}>
+          <div className="glass-card" style={{ padding: '1.15rem', background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '0.75rem' }}>
+            <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#64748b', textTransform: 'uppercase' }}>
+              1. Opening Balance B/F ({activeMonthData.shortLabel})
+            </span>
+            <div style={{ fontSize: '1.65rem', fontWeight: 900, color: '#1e3a8a', marginTop: '0.3rem' }}>
+              ₹ {activeMonthData.openingBf.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+            </div>
+            <div style={{ fontSize: '0.73rem', color: '#475569', marginTop: '0.35rem' }}>
+              Added Due in {activeMonthData.shortLabel}: <strong style={{ color: '#b91c1c' }}>+ ₹ {activeMonthData.addedDue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</strong>
+            </div>
+          </div>
+
+          <div className="glass-card" style={{ padding: '1.15rem', background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '0.75rem' }}>
+            <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#15803d', textTransform: 'uppercase' }}>
+              2. Adjusted in {activeMonthData.label}
+            </span>
+            <div style={{ fontSize: '1.65rem', fontWeight: 900, color: '#15803d', marginTop: '0.3rem' }}>
+              ₹ {activeMonthData.adjusted.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+            </div>
+            <p style={{ fontSize: '0.73rem', color: '#166534', margin: '0.35rem 0 0 0' }}>
+              P&L Profit / Cash credited during {activeMonthData.shortLabel}
+            </p>
+          </div>
+
+          <div
+            className="glass-card"
+            style={{
+              padding: '1.15rem',
+              background: activeMonthData.closingBalance > 0 ? '#fff1f2' : '#f0fdf4',
+              border: `2px solid ${activeMonthData.closingBalance > 0 ? '#f43f5e' : '#22c55e'}`,
+              borderRadius: '0.75rem'
+            }}
+          >
+            <span style={{ fontSize: '0.75rem', fontWeight: 800, color: activeMonthData.closingBalance > 0 ? '#e11d48' : '#15803d', textTransform: 'uppercase' }}>
+              3. Month Closing Balance ({activeMonthData.shortLabel})
+            </span>
+            <div style={{ fontSize: '1.65rem', fontWeight: 900, color: activeMonthData.closingBalance > 0 ? '#e11d48' : '#15803d', marginTop: '0.3rem' }}>
+              ₹ {Math.abs(activeMonthData.closingBalance).toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+            </div>
+            <p style={{ fontSize: '0.73rem', color: '#475569', margin: '0.35rem 0 0 0' }}>
+              Opening B/F + Added − Adjusted in {activeMonthData.shortLabel}
+            </p>
+          </div>
+        </div>
+      ) : (
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(270px, 1fr))', gap: '1rem', marginBottom: '1.25rem' }}>
+          {/* Card 1 */}
+          <div className="glass-card" style={{ padding: '1.15rem', background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '0.75rem' }}>
+            <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#64748b', textTransform: 'uppercase' }}>
+              1. Total Investment Share Due
+            </span>
+            <div style={{ fontSize: '1.65rem', fontWeight: 900, color: '#1e3a8a', marginTop: '0.3rem' }}>
+              ₹ {summary.totalDue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+            </div>
+            <div style={{ fontSize: '0.73rem', color: '#475569', marginTop: '0.35rem', display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+              <span>Opening: <strong>₹{summary.openingTotal.toLocaleString('en-IN')}</strong></span>
+              <span>| Machines: <strong>₹{summary.machineAddedTotal.toLocaleString('en-IN')}</strong></span>
+              {summary.lossAddedTotal > 0 && (
+                <span style={{ color: '#b91c1c' }}>| Loss: <strong>₹{summary.lossAddedTotal.toLocaleString('en-IN')}</strong></span>
+              )}
+            </div>
+          </div>
+
+          {/* Card 2 */}
+          <div className="glass-card" style={{ padding: '1.15rem', background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '0.75rem' }}>
+            <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#15803d', textTransform: 'uppercase' }}>
+              2. Total Adjusted (P&L Profit + Cash)
+            </span>
+            <div style={{ fontSize: '1.65rem', fontWeight: 900, color: '#15803d', marginTop: '0.3rem' }}>
+              ₹ {summary.totalAdjusted.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+            </div>
+            <div style={{ fontSize: '0.73rem', color: '#166534', marginTop: '0.35rem', display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+              <span>P&L Profit: <strong>₹{summary.pnlProfitAdjustedTotal.toLocaleString('en-IN')}</strong></span>
+              <span>| Cash Paid: <strong>₹{summary.cashPaidTotal.toLocaleString('en-IN')}</strong></span>
+            </div>
+          </div>
+
+          {/* Card 3 */}
+          <div
+            className="glass-card"
+            style={{
+              padding: '1.15rem',
+              background: summary.remainingBalance > 0 ? '#fff1f2' : '#f0fdf4',
+              border: `2px solid ${summary.remainingBalance > 0 ? '#f43f5e' : '#22c55e'}`,
+              borderRadius: '0.75rem'
+            }}
+          >
+            <span style={{ fontSize: '0.75rem', fontWeight: 800, color: summary.remainingBalance > 0 ? '#e11d48' : '#15803d', textTransform: 'uppercase' }}>
+              {summary.remainingBalance > 0
+                ? '3. Balance Still Receivable (Due)'
+                : (summary.remainingBalance === 0 ? '3. Fully Settled (Nil Balance)' : '3. Excess Recovered / Credit')}
+            </span>
+            <div style={{ fontSize: '1.65rem', fontWeight: 900, color: summary.remainingBalance > 0 ? '#e11d48' : '#15803d', marginTop: '0.3rem' }}>
+              ₹ {Math.abs(summary.remainingBalance).toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+            </div>
+            <div style={{ marginTop: '0.4rem' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.72rem', fontWeight: 700, color: '#475569', marginBottom: '0.2rem' }}>
+                <span>Recovery: {summary.progressPct.toFixed(1)}%</span>
+                {summary.estMonthsLeft > 0 && (
+                  <span style={{ color: '#1e40af' }}>~{summary.estMonthsLeft} mo left @ avg ₹{Math.round(summary.avgRecovery).toLocaleString('en-IN')}</span>
+                )}
+              </div>
+              <div style={{ width: '100%', height: '7px', background: '#e2e8f0', borderRadius: '1rem', overflow: 'hidden' }}>
+                <div style={{ width: `${summary.progressPct}%`, height: '100%', background: summary.remainingBalance <= 0 ? '#16a34a' : '#2563eb' }} />
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* VIEW A: MONTH-BY-MONTH CAPITAL SUMMARY SCORECARD                          */}
+      {/* ========================================================================= */}
+      {activePeriod === 'SUMMARY' ? (
+        <div className="glass-card" style={{ padding: '1.15rem', background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '0.75rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.85rem', flexWrap: 'wrap', gap: '0.5rem' }}>
+            <div>
+              <h2 style={{ fontSize: '1rem', fontWeight: 800, color: '#1e3a8a', margin: 0 }}>
+                {selectedPartner} — Month-by-Month Capital Summary
+              </h2>
+              <p className="no-print" style={{ fontSize: '0.76rem', color: '#64748b', margin: '0.15rem 0 0 0' }}>
+                Opening balance carries automatically month-to-month. Click any period to inspect entries.
+              </p>
+            </div>
+          </div>
+
+          <div className="table-container" style={{ border: '1px solid #e2e8f0', borderRadius: '0.4rem', overflow: 'hidden' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+              <thead>
+                <tr style={{ background: '#1e3a8a', color: '#ffffff' }}>
+                  <th style={{ padding: '0.65rem 0.85rem', fontSize: '0.82rem', textAlign: 'left' }}>Month / Period</th>
+                  <th style={{ padding: '0.65rem 0.85rem', fontSize: '0.82rem', textAlign: 'right' }}>Opening B/F (₹)</th>
+                  <th style={{ padding: '0.65rem 0.85rem', fontSize: '0.82rem', textAlign: 'right' }}>Added Due (+ ₹)</th>
+                  <th style={{ padding: '0.65rem 0.85rem', fontSize: '0.82rem', textAlign: 'right', color: '#86efac' }}>Adjusted (- ₹)</th>
+                  <th style={{ padding: '0.65rem 0.85rem', fontSize: '0.82rem', textAlign: 'right', background: '#172554' }}>Closing Balance (₹)</th>
+                  <th style={{ padding: '0.65rem 0.85rem', fontSize: '0.82rem', textAlign: 'center' }} className="no-print">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {monthlySummaries.map((ms, idx) => (
+                  <tr
+                    key={ms.month}
+                    onClick={() => setActivePeriod(ms.month)}
+                    style={{
+                      background: idx % 2 === 0 ? '#ffffff' : '#f8fafc',
+                      borderBottom: '1px solid #e2e8f0',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    <td style={{ padding: '0.7rem 0.85rem', fontWeight: 700, color: '#0f172a', fontSize: '0.86rem' }}>
+                      {ms.label}
+                      <span style={{ marginLeft: '0.45rem', fontSize: '0.7rem', color: '#94a3b8', fontWeight: 600 }}>({ms.count} entries)</span>
+                    </td>
+                    <td style={{ padding: '0.7rem 0.85rem', textAlign: 'right', fontWeight: 600, color: '#475569', fontSize: '0.86rem' }}>
+                      ₹ {ms.openingBf.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                    </td>
+                    <td style={{ padding: '0.7rem 0.85rem', textAlign: 'right', fontWeight: 700, color: ms.addedDue > 0 ? '#b91c1c' : '#94a3b8', fontSize: '0.86rem' }}>
+                      {ms.addedDue > 0 ? `+ ₹ ${ms.addedDue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}` : '-'}
+                    </td>
+                    <td style={{ padding: '0.7rem 0.85rem', textAlign: 'right', fontWeight: 700, color: ms.adjusted > 0 ? '#15803d' : '#94a3b8', fontSize: '0.86rem' }}>
+                      {ms.adjusted > 0 ? `- ₹ ${ms.adjusted.toLocaleString('en-IN', { maximumFractionDigits: 2 })}` : '-'}
+                    </td>
+                    <td style={{ padding: '0.7rem 0.85rem', textAlign: 'right', fontWeight: 800, color: ms.closingBalance > 0 ? '#1e3a8a' : '#15803d', fontSize: '0.9rem' }}>
+                      ₹ {ms.closingBalance.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                    </td>
+                    <td style={{ padding: '0.7rem 0.85rem', textAlign: 'center' }} className="no-print">
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setActivePeriod(ms.month);
+                        }}
+                        style={{ fontSize: '0.74rem', padding: '0.26rem 0.6rem', display: 'inline-flex', alignItems: 'center', gap: '0.25rem', color: '#2563eb', fontWeight: 600 }}
+                      >
+                        <span>View</span>
+                        <ChevronRight size={13} />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : (
+      /* ========================================================================= */
+      /* VIEW B: PASSBOOK TABLE (ALL MONTHS OR SELECTED MONTH WITH OPENING B/F)    */
+      /* ========================================================================= */
       <div className="glass-card" style={{ padding: '1.15rem', background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '0.75rem' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem', flexWrap: 'wrap', gap: '0.6rem' }}>
           <div>
             <h2 style={{ fontSize: '1rem', fontWeight: 800, color: '#0f172a', margin: 0 }}>
-              {selectedPartner} — Capital Account Passbook
+              {selectedPartner} — {activeMonthData ? `${activeMonthData.label} Passbook` : 'Full Capital Passbook (All Months)'}
             </h2>
             <p className="no-print" style={{ fontSize: '0.75rem', color: '#64748b', margin: '0.15rem 0 0 0' }}>
-              Use <strong>+ Past Months Bulk</strong> for pre-Sep 2026 copy entries, and <strong>Profit & Loss</strong> page for Sep 2026+ automatic adjustments.
+              {activeMonthData
+                ? `Showing ${activeMonthData.label} transactions with Opening Balance Brought Forward from prior months.`
+                : <>Use <strong>+ Past Months Bulk</strong> for pre-Sep 2026 copy entries, and <strong>Profit & Loss</strong> page for Sep 2026+ automatic adjustments.</>}
             </p>
           </div>
 
           <div className="no-print" style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
             {[
-              { id: 'all', label: `All (${passbookRows.length})` },
+              { id: 'all', label: `All (${activeMonthData ? activeMonthData.rows.length : passbookRows.length})` },
               { id: 'due', label: 'Opening & Machines (+)' },
               { id: 'pnl', label: 'P&L Adjustments' },
               { id: 'cash', label: 'Cash Paid (-)' }
@@ -1094,12 +1431,37 @@ const PartnerCapital = () => {
               </tr>
             </thead>
             <tbody>
+              {/* TOP OPENING B/F ROW WHEN A SPECIFIC MONTH IS SELECTED */}
+              {activeMonthData && (
+                <tr style={{ background: '#eff6ff', borderBottom: '1px solid #bfdbfe' }}>
+                  <td style={{ padding: '0.48rem 0.75rem', fontSize: '0.8rem', fontWeight: 700, color: '#1e40af' }}>
+                    {`01-${activeMonthData.month.slice(5, 7)}-${activeMonthData.month.slice(0, 4)}`}
+                  </td>
+                  <td style={{ padding: '0.48rem 0.75rem', fontSize: '0.74rem' }}>
+                    <span style={{ display: 'inline-block', padding: '0.14rem 0.45rem', borderRadius: '0.35rem', background: '#dbeafe', color: '#1e40af', fontWeight: 700 }}>
+                      Opening B/F
+                    </span>
+                  </td>
+                  <td style={{ padding: '0.48rem 0.75rem', fontSize: '0.82rem', fontWeight: 700, color: '#1e3a8a' }}>
+                    Opening Balance Brought Forward (Prior Months)
+                  </td>
+                  <td style={{ padding: '0.48rem 0.75rem', textAlign: 'right', color: '#94a3b8' }}>-</td>
+                  <td style={{ padding: '0.48rem 0.75rem', textAlign: 'right', color: '#94a3b8' }}>-</td>
+                  <td style={{ padding: '0.48rem 0.75rem', textAlign: 'right', fontWeight: 800, color: '#1e40af', fontSize: '0.86rem' }}>
+                    ₹ {activeMonthData.openingBf.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                  </td>
+                  <td className="no-print" style={{ textAlign: 'center', fontSize: '0.7rem', color: '#64748b' }}>Auto</td>
+                </tr>
+              )}
+
               {filteredRows.length === 0 ? (
                 <tr>
-                  <td colSpan="7" style={{ textAlign: 'center', padding: '2.25rem', color: '#94a3b8', fontSize: '0.86rem' }}>
-                    {passbookRows.length === 0
-                      ? <>No entries yet for <strong>{selectedPartner}</strong>. Click <strong>"Set Opening"</strong> above to enter initial investment due.</>
-                      : 'No entries match the current filter.'}
+                  <td colSpan="7" style={{ textAlign: 'center', padding: '2rem', color: '#94a3b8', fontSize: '0.86rem' }}>
+                    {activeMonthData
+                      ? `No new transactions recorded during ${activeMonthData.label}.`
+                      : (passbookRows.length === 0
+                          ? <>No entries yet for <strong>{selectedPartner}</strong>. Click <strong>"Set Opening"</strong> above to enter initial investment due.</>
+                          : 'No entries match the current filter.')}
                   </td>
                 </tr>
               ) : (
@@ -1158,16 +1520,18 @@ const PartnerCapital = () => {
             <tfoot>
               <tr style={{ background: '#f8fafc', fontWeight: 800, borderTop: '2px solid #cbd5e1' }}>
                 <td colSpan="3" style={{ padding: '0.6rem 0.75rem', fontSize: '0.86rem', color: '#0f172a' }}>
-                  Overall Account Totals ({selectedPartner})
+                  {activeMonthData
+                    ? `Closing Summary (${activeMonthData.label} — Incl. Opening B/F ₹${activeMonthData.openingBf.toLocaleString('en-IN')})`
+                    : `Overall Account Totals (${selectedPartner})`}
                 </td>
                 <td style={{ padding: '0.6rem 0.75rem', textAlign: 'right', color: '#b91c1c', fontSize: '0.9rem' }}>
-                  ₹ {summary.totalDue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                  ₹ {(activeMonthData ? activeMonthData.addedDue : summary.totalDue).toLocaleString('en-IN', { maximumFractionDigits: 2 })}
                 </td>
                 <td style={{ padding: '0.6rem 0.75rem', textAlign: 'right', color: '#15803d', fontSize: '0.9rem' }}>
-                  ₹ {summary.totalAdjusted.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                  ₹ {(activeMonthData ? activeMonthData.adjusted : summary.totalAdjusted).toLocaleString('en-IN', { maximumFractionDigits: 2 })}
                 </td>
                 <td style={{ padding: '0.6rem 0.75rem', textAlign: 'right', color: '#1e3a8a', fontSize: '0.95rem' }}>
-                  ₹ {summary.remainingBalance.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                  ₹ {(activeMonthData ? activeMonthData.closingBalance : summary.remainingBalance).toLocaleString('en-IN', { maximumFractionDigits: 2 })}
                 </td>
                 <td className="no-print"></td>
               </tr>
@@ -1175,6 +1539,7 @@ const PartnerCapital = () => {
           </table>
         </div>
       </div>
+      )}
 
       {/* Print Signatures */}
       <div className="print-only print-signatures-block" style={{ marginTop: '1.5rem', paddingTop: '0.75rem', display: 'flex', justifyContent: 'space-between', padding: '0 2rem' }}>
