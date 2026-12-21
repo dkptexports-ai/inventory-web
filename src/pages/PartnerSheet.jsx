@@ -170,7 +170,7 @@ const PartnerSheet = () => {
       setError(null);
 
       const [ledgerData, adjData] = await Promise.all([
-        getPartnerLedger(partner, { columns: 'id, date, description, expense, receipt, settlement_month' }),
+        getPartnerLedger(partner, { columns: 'id, date, description, expense, receipt' }),
         getAllPartnerMonthlyAdjustments(partner)
       ]);
 
