@@ -76,9 +76,9 @@ export async function ensureStyle(styleName, vendorId, unit = 'PCS') {
 }
 
 // Transactions
-export async function getRecentTransactions(limit = 10) {
+export async function getRecentTransactions(limit = 10, columns = '*, styles(name, vendors(name))') {
   const { data, error } = await supabase.from('transactions')
-    .select('*, styles(name, vendors(name))')
+    .select(columns)
     .order('created_at', { ascending: false })
     .limit(limit);
   if (error) throw error;
