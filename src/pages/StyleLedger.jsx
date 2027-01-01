@@ -43,9 +43,9 @@ const StyleLedger = () => {
   const exportToExcel = () => {
     const wsData = [
       ['Style Ledger Report'],
-      [`Style: ${styleInfo.name}`, `Customer: ${styleInfo.vendor}`],
+      [`Style: ${styleInfo.name}`, `Default Customer: ${styleInfo.vendor}`],
       [], // empty row
-      ['Date', 'Challan No', 'Batch/Lot No', 'IN (Qty)', 'OUT (Qty)', 'Balance']
+      ['Date', 'Customer', 'Challan No', 'Batch/Lot No', 'IN (Qty)', 'OUT (Qty)', 'Balance']
     ];
 
     transactions.forEach(t => {
@@ -53,6 +53,7 @@ const StyleLedger = () => {
       const formattedDate = `${String(d.getDate()).padStart(2, '0')}-${String(d.getMonth() + 1).padStart(2, '0')}-${d.getFullYear()}`;
       wsData.push([
         formattedDate,
+        t.vendors?.name || t.styles?.vendors?.name || '-',
         t.challan_no || '-',
         t.batch_no || '-',
         t.inward_qty || 0,
@@ -107,6 +108,7 @@ const StyleLedger = () => {
             <thead>
               <tr>
                 <th>Date</th>
+                <th>Customer</th>
                 <th>Challan No</th>
                 <th>Batch / Lot</th>
                 <th style={{ textAlign: 'right' }}>IN</th>
@@ -116,9 +118,9 @@ const StyleLedger = () => {
             </thead>
             <tbody>
               {loading ? (
-                <tr><td colSpan="6" style={{ textAlign: 'center' }}>Loading ledger...</td></tr>
+                <tr><td colSpan="7" style={{ textAlign: 'center' }}>Loading ledger...</td></tr>
               ) : transactions.length === 0 ? (
-                <tr><td colSpan="6" style={{ textAlign: 'center' }}>No transactions found for this style</td></tr>
+                <tr><td colSpan="7" style={{ textAlign: 'center' }}>No transactions found for this style</td></tr>
               ) : (
                 transactions.map((t, idx) => {
                   const d = new Date(t.date || t.created_at);
@@ -126,6 +128,7 @@ const StyleLedger = () => {
                   return (
                     <tr key={t.id || idx}>
                       <td>{formattedDate}</td>
+                      <td>{t.vendors?.name || t.styles?.vendors?.name || '-'}</td>
                       <td>{t.challan_no || '-'}</td>
                     <td><span className="badge badge-neutral">{t.batch_no || '-'}</span></td>
                     <td style={{ textAlign: 'right', color: 'var(--success)', fontWeight: 500 }}>

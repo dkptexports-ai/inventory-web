@@ -75,10 +75,61 @@ export async function ensureStyle(styleName, vendorId, unit = 'PCS') {
   return newStyle.id;
 }
 
-// Transactions
-export async function getRecentTransactions(limit = 10, columns = '*, styles(name, vendors(name))') {
+// Transactions (Resilient per-transaction vendor_id support for shared materials like 20X32)
+let txHasVendorColumn = null;
+
+const isVendorColMissingErr = (error) => {
+  if (!error) return false;
+  const msg = String(error.message || '').toLowerCase();
+  return (
+    error.code === '42703' ||
+    error.code === 'PGRST200' ||
+    error.code === 'PGRST204' ||
+    msg.includes('vendor_id') ||
+    msg.includes('relationship between') ||
+    msg.includes('schema cache')
+  );
+};
+
+export async function checkTransactionVendorSupport(forceProbe = false) {
+  if (!forceProbe && txHasVendorColumn !== null) return txHasVendorColumn;
+  const { error } = await supabase.from('transactions').select('vendor_id').limit(1);
+  if (error && isVendorColMissingErr(error)) {
+    txHasVendorColumn = false;
+    return false;
+  }
+  txHasVendorColumn = true;
+  return true;
+}
+
+const stripVendorJoin = (cols) =>
+  cols
+    .replace(/,\s*vendors\(name\)/g, '')
+    .replace(/vendors\(name\)\s*,/g, '')
+    .replace(/,\s*vendor_id/g, '')
+    .replace(/vendor_id\s*,/g, '');
+
+export async function getRecentTransactions(limit = 10, columns = '*, vendors(name), styles(name, vendors(name))') {
+  const withVendorCols = columns.includes('vendors(name)') || columns === '*'
+    ? (columns === '*' ? '*, vendors(name), styles(name, vendors(name))' : columns)
+    : `${columns}, vendors(name)`;
+
+  if (txHasVendorColumn !== false) {
+    const { data, error } = await supabase.from('transactions')
+      .select(withVendorCols)
+      .order('created_at', { ascending: false })
+      .limit(limit);
+    if (!error) {
+      txHasVendorColumn = true;
+      return data;
+    }
+    if (!isVendorColMissingErr(error)) throw error;
+    txHasVendorColumn = false;
+  }
+
+  const fallbackCols = stripVendorJoin(withVendorCols);
   const { data, error } = await supabase.from('transactions')
-    .select(columns)
+    .select(fallbackCols)
     .order('created_at', { ascending: false })
     .limit(limit);
   if (error) throw error;
@@ -86,16 +137,32 @@ export async function getRecentTransactions(limit = 10, columns = '*, styles(nam
 }
 
 export async function addTransaction(payload) {
-  // If payload is an array (multi-insert), insert all
   const dataToInsert = Array.isArray(payload) ? payload : [payload];
   const { error } = await supabase.from('transactions').insert(dataToInsert);
-  if (error) throw error;
+  if (error) {
+    if (isVendorColMissingErr(error)) {
+      txHasVendorColumn = false;
+      const stripped = dataToInsert.map(({ vendor_id, ...rest }) => rest);
+      const { error: retryErr } = await supabase.from('transactions').insert(stripped);
+      if (retryErr) throw retryErr;
+      return true;
+    }
+    throw error;
+  }
   return true;
 }
 
 export async function updateTransaction(id, payload) {
   const { data, error } = await supabase.from('transactions').update(payload).eq('id', id).select().single();
-  if (error) throw error;
+  if (error) {
+    if (isVendorColMissingErr(error)) {
+      txHasVendorColumn = false;
+      if (payload.vendor_id !== undefined) {
+        throw new Error('Customer per-challan update requires running the 1-line SQL setup in Supabase SQL Editor first.');
+      }
+    }
+    throw error;
+  }
   return data;
 }
 
@@ -201,20 +268,48 @@ export async function getNextBatchNumber(styleName, transactionDateStr = null) {
 }
 
 export async function getStyleLedger(styleId) {
+  const cols = txHasVendorColumn === false
+    ? '*, styles(name, vendors(name))'
+    : '*, vendors(name), styles(name, vendors(name))';
   const { data, error } = await supabase.from('transactions')
-    .select('*, styles(name, vendors(name))')
+    .select(cols)
     .eq('style_id', styleId)
-    .order('created_at', { ascending: true }); // Ascending for running balance calculation
-  if (error) throw error;
+    .order('created_at', { ascending: true });
+  if (error) {
+    if (isVendorColMissingErr(error)) {
+      txHasVendorColumn = false;
+      const { data: fb, error: fbErr } = await supabase.from('transactions')
+        .select('*, styles(name, vendors(name))')
+        .eq('style_id', styleId)
+        .order('created_at', { ascending: true });
+      if (fbErr) throw fbErr;
+      return fb;
+    }
+    throw error;
+  }
   return data;
 }
 
 export async function getBatchLedger(batchNo) {
+  const cols = txHasVendorColumn === false
+    ? '*, styles(name, vendors(name))'
+    : '*, vendors(name), styles(name, vendors(name))';
   const { data, error } = await supabase.from('transactions')
-    .select('*, styles(name, vendors(name))')
+    .select(cols)
     .eq('batch_no', batchNo)
     .order('created_at', { ascending: true });
-  if (error) throw error;
+  if (error) {
+    if (isVendorColMissingErr(error)) {
+      txHasVendorColumn = false;
+      const { data: fb, error: fbErr } = await supabase.from('transactions')
+        .select('*, styles(name, vendors(name))')
+        .eq('batch_no', batchNo)
+        .order('created_at', { ascending: true });
+      if (fbErr) throw fbErr;
+      return fb;
+    }
+    throw error;
+  }
   return data;
 }
 
@@ -234,21 +329,49 @@ export async function getDashboardStats() {
 
 // Billing
 export async function getPendingChallans() {
-  // get transactions that are not billed
+  const cols = txHasVendorColumn === false
+    ? '*, styles(name, vendors(name))'
+    : '*, vendors(name), styles(name, vendors(name))';
   const { data, error } = await supabase.from('transactions')
-    .select('*, styles(name, vendors(name))')
+    .select(cols)
     .eq('bill_status', 'Pending')
     .order('created_at', { ascending: false });
-  if (error) throw error;
+  if (error) {
+    if (isVendorColMissingErr(error)) {
+      txHasVendorColumn = false;
+      const { data: fb, error: fbErr } = await supabase.from('transactions')
+        .select('*, styles(name, vendors(name))')
+        .eq('bill_status', 'Pending')
+        .order('created_at', { ascending: false });
+      if (fbErr) throw fbErr;
+      return fb;
+    }
+    throw error;
+  }
   return data;
 }
 
 export async function getBatchesForBilling() {
-  const { data: pendingTx, error } = await supabase.from('transactions')
-    .select('*, styles(name, vendors(name))')
+  const cols = txHasVendorColumn === false
+    ? '*, styles(name, vendors(name))'
+    : '*, vendors(name), styles(name, vendors(name))';
+  let { data: pendingTx, error } = await supabase.from('transactions')
+    .select(cols)
     .not('batch_no', 'is', null)
     .gt('outward_qty', 0);
-  if (error) throw error;
+  if (error) {
+    if (isVendorColMissingErr(error)) {
+      txHasVendorColumn = false;
+      const fb = await supabase.from('transactions')
+        .select('*, styles(name, vendors(name))')
+        .not('batch_no', 'is', null)
+        .gt('outward_qty', 0);
+      if (fb.error) throw fb.error;
+      pendingTx = fb.data;
+    } else {
+      throw error;
+    }
+  }
   
   if (!pendingTx || pendingTx.length === 0) return [];
 
@@ -276,6 +399,7 @@ export async function getBatchesForBilling() {
         id: t.batch_no,
         batch_no: t.batch_no,
         styles: t.styles,
+        vendors: t.vendors || t.styles?.vendors,
         firm: t.firm,
         date: t.date || t.created_at,
         balance: balance,
@@ -283,6 +407,9 @@ export async function getBatchesForBilling() {
         transaction_ids: []
       };
     } else {
+      if (t.vendors?.name) {
+        batchesMap[t.batch_no].vendors = t.vendors;
+      }
       if (t.bill_status === 'Pending') {
         batchesMap[t.batch_no].bill_status = 'Pending';
       }

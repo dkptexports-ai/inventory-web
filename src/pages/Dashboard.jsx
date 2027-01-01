@@ -124,7 +124,7 @@ const Dashboard = () => {
               ) : (
                 recent.map(t => (
                   <tr key={t.id}>
-                    <td>{t.styles?.vendors?.name}</td>
+                    <td>{t.vendors?.name || t.styles?.vendors?.name}</td>
                     <td>{t.styles?.name}</td>
                     <td>{t.challan_no || '-'}</td>
                     <td><span className="badge badge-neutral">{t.batch_no || '-'}</span></td>

@@ -226,6 +226,9 @@ CREATE POLICY "Allow public read/write on partner_monthly_adjustments" ON partne
 -- Optional settlement month for partner ledger receipts/expenses
 ALTER TABLE partner_ledgers ADD COLUMN IF NOT EXISTS settlement_month TEXT;
 
+-- Per-transaction customer override (allows multiple customers to share the same material/style name)
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS vendor_id UUID REFERENCES vendors(id);
+
 -- Partner Capital Settings (PIN Protection, Partner Names & Share Ratio)
 CREATE TABLE IF NOT EXISTS partner_capital_settings (
   id UUID DEFAULT gen_random_uuid() PRIMARY KEY,

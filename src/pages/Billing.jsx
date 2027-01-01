@@ -52,7 +52,7 @@ const Billing = () => {
   
   // Generate unique lists for datalists
   const uniqueFirms = [...new Set(challans.map(c => c.firm).filter(Boolean))].sort();
-  const uniqueVendors = [...new Set(challans.map(c => c.styles?.vendors?.name).filter(Boolean))].sort();
+  const uniqueVendors = [...new Set(challans.map(c => c.vendors?.name || c.styles?.vendors?.name).filter(Boolean))].sort();
   const uniqueStyles = [...new Set(challans.map(c => c.styles?.name).filter(Boolean))].sort();
 
   const filteredChallans = challans
@@ -77,7 +77,8 @@ const Billing = () => {
       if (filterFirm && c.firm !== filterFirm) return false;
       
       // Vendor Filter
-      if (filterVendor && c.styles?.vendors?.name !== filterVendor) return false;
+      const cVendor = c.vendors?.name || c.styles?.vendors?.name;
+      if (filterVendor && cVendor !== filterVendor) return false;
       
       // Style Filter
       if (filterStyle && c.styles?.name !== filterStyle) return false;
@@ -110,8 +111,8 @@ const Billing = () => {
       if (firmA > firmB) return 1;
       
       // Priority 4: Vendor alphabetically
-      const vendorA = (a.styles?.vendors?.name || '').toLowerCase();
-      const vendorB = (b.styles?.vendors?.name || '').toLowerCase();
+      const vendorA = (a.vendors?.name || a.styles?.vendors?.name || '').toLowerCase();
+      const vendorB = (b.vendors?.name || b.styles?.vendors?.name || '').toLowerCase();
       if (vendorA < vendorB) return -1;
       if (vendorA > vendorB) return 1;
       
@@ -143,7 +144,7 @@ const Billing = () => {
         <div className="glass-card stat-card" style={{ padding: '1rem' }}>
           <h3 style={{ fontSize: '0.875rem', color: 'var(--text-muted)' }}>Pending Vendors</h3>
           <p style={{ fontSize: '1.5rem', fontWeight: 600, marginTop: '0.5rem', color: 'var(--accent-primary)' }}>
-            {new Set(pendingOnly.map(c => c.styles?.vendors?.name).filter(Boolean)).size}
+            {new Set(pendingOnly.map(c => c.vendors?.name || c.styles?.vendors?.name).filter(Boolean)).size}
           </p>
         </div>
         <div className="glass-card stat-card" style={{ padding: '1rem' }}>
@@ -288,7 +289,7 @@ const Billing = () => {
                       </Link>
                     </td>
                     <td>{c.firm || '-'}</td>
-                    <td>{c.styles?.vendors?.name}</td>
+                    <td>{c.vendors?.name || c.styles?.vendors?.name}</td>
                     <td>{c.styles?.name}</td>
                     <td>
                       <span className={`badge ${c.balance === 0 ? 'badge-primary' : 'badge-danger'}`}>

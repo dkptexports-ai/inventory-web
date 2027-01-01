@@ -1,6 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { getVendors, getStyles, getStylesWithBalances, ensureStyle, ensureVendor, addTransaction, getRecentTransactions, getNextBatchNumber, getBatchesByExactStyle, getBatchLedger, updateTransaction, deleteTransaction } from '../lib/api';
-import { Plus, Trash2, Save, Edit2, X, Check, Info } from 'lucide-react';
+import { getVendors, getStyles, getStylesWithBalances, ensureStyle, ensureVendor, addTransaction, getRecentTransactions, getNextBatchNumber, getBatchesByExactStyle, getBatchLedger, updateTransaction, deleteTransaction, checkTransactionVendorSupport } from '../lib/api';
+import { Plus, Trash2, Save, Edit2, X, Check, Info, Copy, AlertCircle } from 'lucide-react';
+
+const TX_VENDOR_SQL = 'ALTER TABLE transactions ADD COLUMN IF NOT EXISTS vendor_id UUID REFERENCES vendors(id);';
 
 
 const BatchLedgerModal = ({ batchNo, onClose }) => {
@@ -236,13 +238,17 @@ const Transactions = () => {
   const [success, setSuccess] = useState(false);
 
   const [editingId, setEditingId] = useState(null);
-  const [editForm, setEditForm] = useState({ date: '', challan_no: '', batch_no: '', inward_qty: '', outward_qty: '', firm: 'MC' });
+  const [editForm, setEditForm] = useState({ date: '', challan_no: '', batch_no: '', inward_qty: '', outward_qty: '', firm: 'MC', vendorName: '', originalVendorName: '' });
+  const [vendorColReady, setVendorColReady] = useState(true);
+  const [sqlCopiedMsg, setSqlCopiedMsg] = useState(false);
   
   const [searchDate, setSearchDate] = useState('');
   const [searchChallan, setSearchChallan] = useState('');
+  const [searchCustomer, setSearchCustomer] = useState('');
   const [searchStyle, setSearchStyle] = useState('');
 
   const startEdit = (t) => {
+    const currVendor = t.vendors?.name || t.styles?.vendors?.name || '';
     setEditingId(t.id);
     setEditForm({
       date: (t.date || t.created_at).split('T')[0],
@@ -250,25 +256,37 @@ const Transactions = () => {
       batch_no: t.batch_no || '',
       inward_qty: t.inward_qty || 0,
       outward_qty: t.outward_qty || 0,
-      firm: t.firm || 'MC'
+      firm: t.firm || 'MC',
+      vendorName: currVendor,
+      originalVendorName: currVendor
     });
   };
 
   const saveEdit = async (id) => {
     try {
-      await updateTransaction(id, {
+      const updatePayload = {
         date: editForm.date,
         challan_no: editForm.challan_no,
         batch_no: editForm.batch_no,
         inward_qty: Number(editForm.inward_qty) || 0,
         outward_qty: Number(editForm.outward_qty) || 0,
         firm: editForm.firm
-      });
+      };
+
+      const trimmedVendor = (editForm.vendorName || '').trim();
+      const customerChanged = trimmedVendor && trimmedVendor !== editForm.originalVendorName;
+
+      if (trimmedVendor && (vendorColReady || customerChanged)) {
+        const ensuredVid = await ensureVendor(trimmedVendor);
+        if (ensuredVid) updatePayload.vendor_id = ensuredVid;
+      }
+
+      await updateTransaction(id, updatePayload);
       setEditingId(null);
       loadInitialData();
     } catch (err) {
       console.error(err);
-      alert('Failed to update transaction');
+      alert(err.message || 'Failed to update transaction');
     }
   };
 
@@ -290,11 +308,15 @@ const Transactions = () => {
 
   async function loadInitialData() {
     try {
-      const v = await getVendors();
+      const [hasVCol, v, s, r] = await Promise.all([
+        checkTransactionVendorSupport(true),
+        getVendors(),
+        getStylesWithBalances(),
+        getRecentTransactions(10000)
+      ]);
+      setVendorColReady(hasVCol);
       setVendors(v);
-      const s = await getStylesWithBalances();
       setStyles(s);
-      const r = await getRecentTransactions(10000);
       setRecent(r);
     } catch (err) {
       console.error(err);
@@ -386,6 +408,7 @@ const Transactions = () => {
         const styleId = await ensureStyle(item.styleName, vendor_id);
         transactionsToInsert.push({
           style_id: styleId,
+          vendor_id: vendor_id,
           challan_no: challanNo,
           batch_no: item.batch_no || null,
           inward_qty: Number(item.inward_qty) || 0,
@@ -415,6 +438,39 @@ const Transactions = () => {
       <header className="page-header">
         <h1 className="page-title">Transaction Manager (Multi-Entry)</h1>
       </header>
+
+      {!vendorColReady && (
+        <div className="glass-card" style={{ marginBottom: '1rem', padding: '0.75rem 1rem', background: 'rgba(245, 158, 11, 0.12)', border: '1px solid rgba(245, 158, 11, 0.45)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', fontSize: '0.82rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            <AlertCircle size={17} style={{ color: '#f59e0b', flexShrink: 0 }} />
+            <span>
+              <strong>1-Time Setup Needed for Editing Customer per Challan:</strong> Run <code>{TX_VENDOR_SQL}</code> in Supabase SQL Editor, then click Refresh.
+            </span>
+          </div>
+          <div style={{ display: 'flex', gap: '0.4rem' }}>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              style={{ fontSize: '0.75rem', padding: '0.3rem 0.65rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}
+              onClick={() => {
+                navigator.clipboard.writeText(TX_VENDOR_SQL);
+                setSqlCopiedMsg(true);
+                setTimeout(() => setSqlCopiedMsg(false), 3000);
+              }}
+            >
+              <Copy size={13} /> {sqlCopiedMsg ? 'Copied!' : 'Copy 1-Line SQL'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{ fontSize: '0.75rem', padding: '0.3rem 0.65rem' }}
+              onClick={loadInitialData}
+            >
+              Refresh
+            </button>
+          </div>
+        </div>
+      )}
       
       {viewingBatch && <BatchLedgerModal batchNo={viewingBatch} onClose={() => setViewingBatch(null)} />}
       
@@ -560,16 +616,27 @@ const Transactions = () => {
             <input 
               type="text" 
               className="input-field" 
+              placeholder="Search Customer..." 
+              style={{ padding: '0.4rem', fontSize: '0.8rem', width: '140px' }}
+              value={searchCustomer}
+              onChange={e => setSearchCustomer(e.target.value)}
+            />
+            <input 
+              type="text" 
+              className="input-field" 
               placeholder="Search Style..." 
               style={{ padding: '0.4rem', fontSize: '0.8rem', width: '130px' }}
               value={searchStyle}
               onChange={e => setSearchStyle(e.target.value)}
             />
-            {(searchDate || searchChallan || searchStyle) && (
-              <button className="btn btn-secondary" style={{ padding: '0.4rem' }} onClick={() => { setSearchDate(''); setSearchChallan(''); setSearchStyle(''); }}>Clear</button>
+            {(searchDate || searchChallan || searchCustomer || searchStyle) && (
+              <button className="btn btn-secondary" style={{ padding: '0.4rem' }} onClick={() => { setSearchDate(''); setSearchChallan(''); setSearchCustomer(''); setSearchStyle(''); }}>Clear</button>
             )}
           </div>
         </div>
+        <datalist id="edit-vendor-list">
+          {vendors.map(v => <option key={v.id} value={v.name} />)}
+        </datalist>
         <div className="table-container" style={{ border: 'none', borderRadius: 0, maxHeight: '500px', overflowY: 'auto' }}>
           <table>
             <thead>
@@ -577,6 +644,7 @@ const Transactions = () => {
                 <th>Date</th>
                 <th>Challan</th>
                 <th>Firm</th>
+                <th>Customer / Vendor</th>
                 <th>Batch</th>
                 <th>Style</th>
                 <th>IN</th>
@@ -587,24 +655,29 @@ const Transactions = () => {
             <tbody>
               {recent
                 .filter(t => {
+                  const custName = t.vendors?.name || t.styles?.vendors?.name || '';
                   if (searchDate && !(t.date || t.created_at).startsWith(searchDate)) return false;
                   if (searchChallan && !(t.challan_no || '').toLowerCase().includes(searchChallan.toLowerCase())) return false;
+                  if (searchCustomer && !custName.toLowerCase().includes(searchCustomer.toLowerCase())) return false;
                   if (searchStyle && !(t.styles?.name || '').toLowerCase().includes(searchStyle.toLowerCase())) return false;
                   return true;
                 })
                 .length === 0 ? (
-                <tr><td colSpan="8" style={{ textAlign: 'center' }}>No recent activity found</td></tr>
+                <tr><td colSpan="9" style={{ textAlign: 'center' }}>No recent activity found</td></tr>
               ) : (
                 recent
                 .filter(t => {
+                  const custName = t.vendors?.name || t.styles?.vendors?.name || '';
                   if (searchDate && !(t.date || t.created_at).startsWith(searchDate)) return false;
                   if (searchChallan && !(t.challan_no || '').toLowerCase().includes(searchChallan.toLowerCase())) return false;
+                  if (searchCustomer && !custName.toLowerCase().includes(searchCustomer.toLowerCase())) return false;
                   if (searchStyle && !(t.styles?.name || '').toLowerCase().includes(searchStyle.toLowerCase())) return false;
                   return true;
                 })
                 .map(t => {
                   const d = new Date(t.date || t.created_at);
                   const formattedDate = `${String(d.getDate()).padStart(2, '0')}-${String(d.getMonth() + 1).padStart(2, '0')}-${d.getFullYear()}`;
+                  const resolvedCustomer = t.vendors?.name || t.styles?.vendors?.name || '-';
                   if (editingId === t.id) {
                     return (
                       <tr key={t.id}>
@@ -617,6 +690,17 @@ const Transactions = () => {
                             <option value="MC-TUFTING">MC-TUFTING</option>
                             <option value="DKPT-TUFTING">DKPT-TUFTING</option>
                           </select>
+                        </td>
+                        <td>
+                          <input
+                            type="text"
+                            list="edit-vendor-list"
+                            className="input-field"
+                            style={{ padding: '0.2rem', width: '155px' }}
+                            value={editForm.vendorName}
+                            onChange={e => setEditForm({...editForm, vendorName: e.target.value})}
+                            placeholder="Customer..."
+                          />
                         </td>
                         <td><input type="text" className="input-field" style={{ padding: '0.2rem', width: '80px' }} value={editForm.batch_no} onChange={e => setEditForm({...editForm, batch_no: e.target.value})} /></td>
                         <td>{t.styles?.name}</td>
@@ -637,6 +721,7 @@ const Transactions = () => {
                       <td>{formattedDate}</td>
                       <td>{t.challan_no || '-'}</td>
                       <td>{t.firm || '-'}</td>
+                      <td>{resolvedCustomer}</td>
                     <td><span className="badge badge-neutral">{t.batch_no || '-'}</span></td>
                     <td>{t.styles?.name}</td>
                     <td>{t.inward_qty > 0 ? <span className="badge badge-success">{t.inward_qty}</span> : '-'}</td>
